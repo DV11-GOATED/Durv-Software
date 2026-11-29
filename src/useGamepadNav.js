@@ -12,7 +12,7 @@ const KEYMAP = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight
  * LB/RB 4/5, View/Select 8, Menu/Start 9, Guide/PS 16.
  * Handlers: onMove(dir) onConfirm onBack onX onY onStart onQuick onBumper(-1|1)
  * `paused: true` silences everything (Controller Mouse is driving the cursor instead).
- * Select/View is a chord prefix (Select+Start, Select+LB are global combos), so it fires onQuick on RELEASE, and only if no other
+ * Select/View is a chord prefix (Select+LB is a global combo), so it fires onQuick on RELEASE, and only if no other
  * button was pressed while it was held. The Guide/PS button still fires immediately.
  * Keyboard for dev: arrows, Enter, Esc, X, Y, M (menu), Q (quick), [ ] (bumpers).
  */
