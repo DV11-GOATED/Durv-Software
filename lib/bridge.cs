@@ -3,7 +3,7 @@
 // the Electron main process over stdin / stdout (one line per message). Nothing is spawned per poll.
 //
 // stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | RETURN | OVERLAY | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
-// Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold Select+Start = overlay | Select+LB = mouse.
+// Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+Y = in-game menu | Select+LB = mouse.
 // stdin  (commands): MODE idle|mouse|nav | SHELL <hwnd> | FOCUS <hwnd> | SAVEFG | RESTOREFG | TYPE <base64 utf8> |
 //                    KEY bksp|enter|esc|tab | SWITCH | QUIT
 using System;
@@ -56,8 +56,7 @@ public class Core
     long swSince = -1; bool swFired;
     long homeSince; bool homeFired;
     long cooldownUntil;
-    long ssSince = -1; bool ssFired;
-    bool selChord, startChord;
+    long ovSince = -1; bool ovFired;       // L1 + R1 + Y held: in-game overlay
     bool swallow;
 
     bool swActive; long swLast;
@@ -74,7 +73,7 @@ public class Core
         s = sink; this.appPid = appPid;
         switchHold = switcherHoldMs < 100 ? 500 : switcherHoldMs;
         returnHold = returnHoldMs < 200 ? 700 : returnHoldMs;
-        comboHold = comboHoldMs < 100 ? 300 : comboHoldMs;
+        comboHold = comboHoldMs < 100 ? 500 : comboHoldMs;
     }
 
     static double Norm(int v) { double d = v / 32767.0; return d > 1 ? 1 : d < -1 ? -1 : d; }
@@ -142,7 +141,7 @@ public class Core
         {
             ReleaseMouse();
             if (swActive) EndSwitcher(false, now);
-            prevB = 0; ltOn = rtOn = homeWas = false; swSince = -1; swFired = false; ssSince = -1; ssFired = false;
+            prevB = 0; ltOn = rtOn = homeWas = false; swSince = -1; swFired = false; ovSince = -1; ovFired = false;
             return;
         }
 
@@ -153,22 +152,18 @@ public class Core
         rtOn = rtOn ? p.RT > TRIG_OFF : p.RT > TRIG_ON;
         bool selHeld = (b & BACK) != 0;
 
-        // ---- Select + Start, held: overlay ----
-        bool ss = selHeld && (b & START) != 0;
-        if (ss)
+        // ---- L1 + R1 + Y, held: in-game overlay (triggers and sticks must be up, so it never fights the home / switcher combos) ----
+        const int OVERLAY_COMBO = LB | RB | BTN_Y;
+        bool ovHeld = (b & OVERLAY_COMBO) == OVERLAY_COMBO && !ltOn && !rtOn && (b & (THUMB_L | THUMB_R)) == 0 && !selHeld;
+        if (ovHeld)
         {
-            selChord = true; startChord = true;
-            if (ssSince < 0) ssSince = now;
-            if (!ssFired && now - ssSince >= comboHold && !swActive) { ssFired = true; s.Emit("OVERLAY"); }
+            if (ovSince < 0) ovSince = now;
+            if (!ovFired && now - ovSince >= comboHold && !swActive) { ovFired = true; s.Emit("OVERLAY"); }
         }
-        else { ssSince = -1; ssFired = false; }
+        else { ovSince = -1; ovFired = false; }
 
         // ---- Select + LB: virtual mouse on/off ----
-        if (selHeld && (b & LB) != 0 && (pressed & (BACK | LB)) != 0 && !swActive)
-        {
-            selChord = true;
-            s.Emit("MOUSE_TOGGLE");
-        }
+        if (selHeld && (b & LB) != 0 && (pressed & (BACK | LB)) != 0 && !swActive) s.Emit("MOUSE_TOGGLE");
 
         // L1+R1+L3+R3 = home, L2+R2+L3+R3 = switcher. They share L3+R3, so each one requires the other's pair to be UP:
         // pressing all six opens neither.
@@ -206,14 +201,9 @@ public class Core
             if ((pressed & BTN_A) != 0) EndSwitcher(false, now);
             else if ((pressed & BTN_B) != 0) EndSwitcher(true, now);
             else if (now - swLast > 10000) EndSwitcher(false, now);
-            if ((released & BACK) != 0) selChord = false;
             return;
         }
         if (swEdge && now >= cooldownUntil) { StartSwitcher(now); return; }
-
-        if ((released & BACK) != 0) selChord = false;
-        bool startWasChord = startChord;                      // Select+Start must never count as a plain Start press
-        if ((released & START) != 0) startChord = false;
 
         // ---- mode specific ----
         if (swallow)
@@ -225,7 +215,7 @@ public class Core
         if (selHeld) { ReleaseMouse(); return; }           // Select is a chord prefix: nothing else acts while it is down
 
         if (mode == "mouse") MouseTick(p, b, pressed, released, dt);
-        else if (mode == "nav") NavTick(p, b, pressed, released, now, startWasChord);
+        else if (mode == "nav") NavTick(p, b, pressed, released, now);
     }
 
     // ---------------- virtual mouse ----------------
@@ -283,8 +273,9 @@ public class Core
         else if (now >= repNext[i]) { s.Emit("NAV " + RepNames[i]); repNext[i] = now + 120; }
     }
 
-    void NavTick(PadState p, int b, int pressed, int released, long now, bool startWasChord)
+    void NavTick(PadState p, int b, int pressed, int released, long now)
     {
+        if ((b & (LB | RB)) == (LB | RB)) return;           // L1 + R1 together is the start of the overlay combo: not menu input
         double lx = Norm(p.LX), ly = Norm(p.LY);
         Rep(0, (b & DPAD_UP) != 0 || ly > 0.55, now);
         Rep(1, (b & DPAD_DOWN) != 0 || ly < -0.55, now);
@@ -296,7 +287,7 @@ public class Core
         if ((pressed & BTN_B) != 0) s.Emit("NAV back");
         if ((pressed & BTN_X) != 0) s.Emit("NAV x");
         if ((pressed & BTN_Y) != 0) s.Emit("NAV y");
-        if ((released & START) != 0 && !startWasChord) s.Emit("NAV start");   // on release, so a chord never counts as a Start press
+        if ((released & START) != 0) s.Emit("NAV start");     // on release
     }
 }
 
