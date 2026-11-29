@@ -1,0 +1,62 @@
+[15:38:35] starting the input bridge
+[15:38:36] ERROR: Add-Type : c:\Users\Administrator\AppData\Local\Temp\wh1ovhdn\wh1ovhdn.0.cs(60) : Warning as Error: The field 
+'Core.selChord' is assigned but its value is never used
+c:\Users\Administrator\AppData\Local\Temp\wh1ovhdn\wh1ovhdn.0.cs(59) :     long ssSince = -1; bool ssFired;
+[15:38:36] ERROR: c:\Users\Administrator\AppData\Local\Temp\wh1ovhdn\wh1ovhdn.0.cs(60) : >>>     bool selChord, startChord;
+c:\Users\Administrator\AppData\Local\Temp\wh1ovhdn\wh1ovhdn.0.cs(61) :     bool swallow;
+At C:\Users\Administrator\AppData\Roaming\Durv Software\bridge.ps1:4 char:1
++ Add-Type -TypeDefinition ([IO.File]::ReadAllText($src))
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidData: (Microsoft.Power...peCompilerError:AddTypeCompilerError) [Add-Type], Except 
+   ion
+    + FullyQualifiedErrorId : SOURCE_CODE_ERROR,Microsoft.PowerShell.Commands.AddTypeCommand
+[15:38:36] helper exited (code 1) before it was ready
+[15:38:40] ERROR: Add-Type : c:\Users\Administrator\AppData\Local\Temp\ngensis5\ngensis5.0.cs(60) : Warning as Error: The field 
+'Core.selChord' is assigned but its value is never used
+c:\Users\Administrator\AppData\Local\Temp\ngensis5\ngensis5.0.cs(59) :     long ssSince = -1; bool ssFired;
+[15:38:40] ERROR: c:\Users\Administrator\AppData\Local\Temp\ngensis5\ngensis5.0.cs(60) : >>>     bool selChord, startChord;
+c:\Users\Administrator\AppData\Local\Temp\ngensis5\ngensis5.0.cs(61) :     bool swallow;
+At C:\Users\Administrator\AppData\Roaming\Durv Software\bridge.ps1:4 char:1
++ Add-Type -TypeDefinition ([IO.File]::ReadAllText($src))
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidData: (Microsoft.Power...peCompilerError:AddTypeCompilerError) [Add-Type], Except 
+   ion
+    + FullyQualifiedErrorId : SOURCE_CODE_ERROR,Microsoft.PowerShell.Commands.AddTypeCommand
+[15:38:40] helper exited (code 1) before it was ready
+[15:38:44] ERROR: Add-Type : c:\Users\Administrator\AppData\Local\Temp\io30hjyh\io30hjyh.0.cs(60) : Warning as Error: The field 
+'Core.selChord' is assigned but its value is never used
+[15:38:44] ERROR: c:\Users\Administrator\AppData\Local\Temp\io30hjyh\io30hjyh.0.cs(59) :     long ssSince = -1; bool ssFired;
+c:\Users\Administrator\AppData\Local\Temp\io30hjyh\io30hjyh.0.cs(60) : >>>     bool selChord, startChord;
+c:\Users\Administrator\AppData\Local\Temp\io30hjyh\io30hjyh.0.cs(61) :     bool swallow;
+At C:\Users\Administrator\AppData\Roaming\Durv Software\bridge.ps1:4 char:1
++ Add-Type -TypeDefinition ([IO.File]::ReadAllText($src))
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidData: (Microsoft.Power...peCompilerError:AddTypeCompilerError) [Add-Type], Except 
+   ion
+    + FullyQualifiedErrorId : SOURCE_CODE_ERROR,Microsoft.PowerShell.Commands.AddTypeCommand
+[15:38:44] helper exited (code 1) before it was ready
+[15:38:47] ERROR: Add-Type : c:\Users\Administrator\AppData\Local\Temp\0fplbahi\0fplbahi.0.cs(60) : Warning as Error: The field 
+'Core.selChord' is assigned but its value is never used
+c:\Users\Administrator\AppData\Local\Temp\0fplbahi\0fplbahi.0.cs(59) :     long ssSince = -1; bool ssFired;
+[15:38:48] ERROR: c:\Users\Administrator\AppData\Local\Temp\0fplbahi\0fplbahi.0.cs(60) : >>>     bool selChord, startChord;
+c:\Users\Administrator\AppData\Local\Temp\0fplbahi\0fplbahi.0.cs(61) :     bool swallow;
+At C:\Users\Administrator\AppData\Roaming\Durv Software\bridge.ps1:4 char:1
++ Add-Type -TypeDefinition ([IO.File]::ReadAllText($src))
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidData: (Microsoft.Power...peCompilerError:AddTypeCompilerError) [Add-Type], Except 
+   ion
+    + FullyQualifiedErrorId : SOURCE_CODE_ERROR,Microsoft.PowerShell.Commands.AddTypeCommand
+[15:38:48] helper exited (code 1) before it was ready
+[15:38:51] ERROR: Add-Type : c:\Users\Administrator\AppData\Local\Temp\hrduk0yj\hrduk0yj.0.cs(60) : Warning as Error: The field 
+'Core.selChord' is assigned but its value is never used
+[15:38:51] ERROR: c:\Users\Administrator\AppData\Local\Temp\hrduk0yj\hrduk0yj.0.cs(59) :     long ssSince = -1; bool ssFired;
+c:\Users\Administrator\AppData\Local\Temp\hrduk0yj\hrduk0yj.0.cs(60) : >>>     bool selChord, startChord;
+c:\Users\Administrator\AppData\Local\Temp\hrduk0yj\hrduk0yj.0.cs(61) :     bool swallow;
+At C:\Users\Administrator\AppData\Roaming\Durv Software\bridge.ps1:4 char:1
++ Add-Type -TypeDefinition ([IO.File]::ReadAllText($src))
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidData: (Microsoft.Power...peCompilerError:AddTypeCompilerError) [Add-Type], Except 
+   ion
+    + FullyQualifiedErrorId : SOURCE_CODE_ERROR,Microsoft.PowerShell.Commands.AddTypeCommand
+[15:38:51] helper exited (code 1) before it was ready
+[15:38:51] giving up: the helper never started
