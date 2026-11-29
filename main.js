@@ -51,9 +51,9 @@ const DEFAULT_CONFIG = {
   sort: 'recent',               // recent | playtime | name
   startupAnimation: true,
   startupSound: true,
-  inputBridge: true,              // background controller reader: L2+R2+L3+R3 switcher, L1+R1+L3+R3 home, Select+Start menu, Controller Mouse
+  inputBridge: true,              // background controller reader: L2+R2+L3+R3 switcher, L1+R1+L3+R3 home, L1+R1+Y in-game menu, Controller Mouse
   returnHoldMs: 700,              // hold L1 + R1 + L3 + R3 this long to jump back to Durv Software
-  overlayHoldMs: 300,             // hold Select + Start this long to open the in-game menu
+  overlayHoldMs: 500,             // hold L1 + R1 + Y this long to open the in-game menu
   bridgeDebug: false,             // true = bridge.log also records every button press the helper sees
   switcherHoldMs: 500,            // hold L2 + R2 + L3 + R3 this long to open the Alt+Tab switcher
   minimizeOnLaunch: false,        // true = minimize the shell when a game's window appears (default: leave it fullscreen behind the game)
@@ -772,7 +772,7 @@ else {
       return net.fetch(pathToFileURL(file).toString())
     })
     createWindow()
-    createOverlay()                  // created hidden, so the first Select + Start is instant
+    createOverlay()                  // created hidden, so the first L1 + R1 + Y is instant
     const cfg = loadCfg()
     if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug }, onBridge)
   })
