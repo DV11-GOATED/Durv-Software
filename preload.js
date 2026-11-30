@@ -29,4 +29,5 @@ contextBridge.exposeInMainWorld('shell', {
   onNav: (cb) => ipcRenderer.on('overlay:nav', (_e, n) => cb(n)),
   onMouse: (cb) => ipcRenderer.on('mouse:state', (_e, on) => cb(on)),
   onHud: (cb) => ipcRenderer.on('hud', (_e, text) => cb(text)),
+  onHold: (cb) => ipcRenderer.on('overlay:hold', (_e, h) => cb(h)),
 })

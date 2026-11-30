@@ -54,6 +54,10 @@ const DEFAULT_CONFIG = {
   inputBridge: true,              // background controller reader: L2+R2+L3+R3 switcher, L1+R1+L3+R3 home, L1+R1+X keyboard, Controller Mouse
   returnHoldMs: 700,              // hold L1 + R1 + L3 + R3 this long to jump back to Durv Software
   overlayHoldMs: 500,             // hold L1 + R1 + X this long to show / hide the on-screen keyboard
+  returnSplash: true,             // hold L1+R1+L3+R3 shows the editable return screen while Durv Software goes fullscreen behind it
+  returnMinMs: 1100,              // the return screen stays up at least this long (ms)
+  returnOutMs: 450,               // length of its fade-out (ms)
+  cursorSize: 64,                 // custom cursor size in pixels: 32, 48, 64, 96, 128 or 256 (bigger = larger and sharper)
   customCursor: true,             // swap the Windows cursors for the ones in the config folder's cursors/ folder while Durv Software runs
   bridgeDebug: false,             // true = bridge.log also records every button press the helper sees
   switcherHoldMs: 500,            // hold L2 + R2 + L3 + R3 this long to open the Alt+Tab switcher
@@ -286,61 +290,36 @@ function createWindow() {
   isDev ? win.loadURL('http://localhost:5173') : win.loadFile(path.join(__dirname, 'dist', 'index.html'))
 }
 
-// Syncs a window to the current primary display resolution (fixes 720p -> 1080p fullscreen crop)
-function fitPrimaryDisplay(w, forceFullScreen = false) {
-  if (!w || w.isDestroyed()) return
-  const b = screen.getPrimaryDisplay().bounds
-  if (forceFullScreen && w.isFullScreen()) {
-    w.setFullScreen(false)
-  }
-  w.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height })
-  if (forceFullScreen) {
-    w.setFullScreen(true)
-  }
-}
-
+// Bring the shell back over whatever is running (game ended, hold L1+R1+L3+R3, second launch of the exe).
+// Smooth: the window is raised while fully transparent (so it can't pop in), then faded in. The running game is never touched.
 let fadeTimer = null
+let returning = false                // the return splash is up
 function raiseShell({ fade = true } = {}) {
   if (!win || win.isDestroyed()) return
   clearInterval(fadeTimer)
-  const doFade = fade && (!win.isFocused() || win.isMinimized())
+  const doFade = fade && (!win.isFocused() || win.isMinimized())       // already in front: nothing to fade
   if (doFade) win.setOpacity(0)
   if (win.isMinimized()) win.restore()
-
-  // 1. Force Windows to exit the game's 720p Exclusive Fullscreen BEFORE showing the shell
-  win.setAlwaysOnTop(true)
-  win.show()
-  win.focus()
-  win.webContents.focus()
+  win.setAlwaysOnTop(true); win.show(); win.focus(); win.webContents.focus()
   bridge.focus(hwndOf(win))
-
-  // 2. Wait briefly for the GPU to snap back from 720p -> 1080p, then re-lock fullscreen bounds
-  const syncAndReveal = () => {
-    if (!win || win.isDestroyed()) return
-    fitPrimaryDisplay(win, true)
-  }
-  setTimeout(syncAndReveal, 160)
-  setTimeout(syncAndReveal, 450)   // second pass catches slower monitor/driver mode switches
-
-  setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false) }, 800)
-
+  if (!win.isFullScreen()) win.setFullScreen(true)
+  setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false) }, 700)
   if (!doFade) return
-  // 3. Delay the fade-in slightly (220ms instead of 90ms) so the 720p top-left frame stays invisible
-  const t0 = Date.now() + 220
+  const t0 = Date.now() + 90                                          // let Windows put the window in front before it appears
   fadeTimer = setInterval(() => {
     if (!win || win.isDestroyed()) return clearInterval(fadeTimer)
     const k = (Date.now() - t0) / 280
     if (k < 0) return
-    win.setOpacity(1 - Math.pow(1 - Math.min(1, k), 3))
+    win.setOpacity(1 - Math.pow(1 - Math.min(1, k), 3))                // ease-out
     if (k >= 1) { win.setOpacity(1); clearInterval(fadeTimer) }
   }, 16)
-  setTimeout(() => { if (win && !win.isDestroyed()) win.setOpacity(1) }, 1400)
+  setTimeout(() => { if (win && !win.isDestroyed()) win.setOpacity(1) }, 1200)     // safety net: never stay see-through
 }
 
 function reclaim() {
   if (!win || win.isDestroyed()) return
   hideOverlay()
-  raiseShell()
+  raiseShell({ fade: !returning })
   win.webContents.send('shell:returned')
   sys.status().catch(() => {})
 }
@@ -396,7 +375,7 @@ function hideOverlay() {
   if (overlayView === 'hidden') return
   overlayView = 'hidden'
   syncMode()
-  if (overlayWin && !overlayWin.isDestroyed()) overlayWin.hide()
+  if (overlayWin && !overlayWin.isDestroyed()) { overlayWin.webContents.send('overlay:show', { view: 'hidden' }); overlayWin.hide() }   // reset the page too, or the next show reveals stale content
 }
 
 // Brief toast (e.g. "Controller Mouse: On") that never blocks clicks or steals focus.
@@ -423,7 +402,8 @@ function setMouse(on) {
 
 function onBridge(line) {
   if (line === 'BRIDGE_FAILED') hud('Controller shortcuts unavailable. See bridge.log in the config folder.')
-  else if (line === 'RETURN') reclaim()
+  else if (line === 'RETURN') { clearHold(); returnToShell() }
+  else if (line.startsWith('HOLD ')) { const [, name, pct] = line.split(' '); if (name === 'none') clearHold(); else showHold(name, Number(pct) || 0) }
   else if (line === 'MOUSE_TOGGLE') setMouse(!mouseOn)
   else if (line === 'KEYBOARD') { if (overlayView !== 'keyboard') showOverlay('keyboard') }            // X while Controller Mouse is on
   else if (line === 'KEYBOARD_TOGGLE') { if (overlayView === 'keyboard') hideOverlay(); else showOverlay('keyboard') }   // hold L1 + R1 + X
@@ -438,6 +418,114 @@ ipcMain.handle('mouse:get', () => mouseOn)
 ipcMain.handle('mouse:toggle', () => setMouse(!mouseOn))
 ipcMain.handle('kb:type', (_e, text) => { bridge.type(String(text).slice(0, 64)); return true })
 ipcMain.handle('kb:key', (_e, k) => { if (['bksp', 'enter', 'esc', 'tab'].includes(k)) bridge.key(k); return true })
+
+// ---------- hold-progress bar ----------
+// While one of the hold combos is being held, the bridge reports how far along it is and this shows a small bar
+// ("Return to Durv Software?" filling up) in the overlay window. Click-through, never takes focus.
+function showHold(name, pct) {
+  const o = createOverlay()
+  if (overlayView === 'hidden' || overlayView === 'hud') {
+    clearTimeout(overlayTimer)
+    o.setBounds(screen.getPrimaryDisplay().bounds)
+    o.setAlwaysOnTop(true, 'screen-saver')
+    overlayView = 'hold'
+    syncMode()
+    o.webContents.send('overlay:show', { view: 'hold', mouse: mouseOn })
+    o.showInactive()
+  }
+  o.webContents.send('overlay:hold', { name, pct })
+}
+function clearHold() {
+  if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:hold', null)
+  if (overlayView === 'hold') hideOverlay()
+}
+
+// ---------- return-to-home splash ----------
+// Hold L1+R1+L3+R3 -> a fullscreen "returning" screen (an HTML page you can edit freely, see lib/return-screen/index.html) covers
+// everything while Durv Software goes fullscreen behind it. A game <-> desktop resolution switch therefore happens out of sight.
+// When the shell is really up (in front, fullscreen, display settled, page painted) the splash fades out. The game keeps running.
+let returnWin = null
+
+function returnScreenDir() {                 // <config folder>/return-screen, copied from the app the first time, then yours
+  const dir = path.join(dataDir(), 'return-screen')
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    const src = path.join(__dirname, 'lib', 'return-screen')
+    for (const f of fs.readdirSync(src)) {
+      const dst = path.join(dir, f)
+      if (!fs.existsSync(dst)) fs.writeFileSync(dst, fs.readFileSync(path.join(src, f)))
+    }
+  } catch {}
+  return dir
+}
+
+function createReturnWin() {
+  if (returnWin && !returnWin.isDestroyed()) return returnWin
+  const b = screen.getPrimaryDisplay().bounds
+  returnWin = new BrowserWindow({
+    x: b.x, y: b.y, width: b.width, height: b.height,
+    frame: false, alwaysOnTop: true, skipTaskbar: true, focusable: false, show: false,
+    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false, hasShadow: false,
+    backgroundColor: '#05050b',
+    webPreferences: { preload: path.join(__dirname, 'lib', 'return-preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+  })
+  returnWin.setAlwaysOnTop(true, 'screen-saver')       // above the game and above the shell while it comes up
+  returnWin.setIgnoreMouseEvents(true)
+  returnWin.loadFile(path.join(returnScreenDir(), 'index.html')).catch(() => {})
+  returnWin.on('closed', () => { returnWin = null })
+  return returnWin
+}
+
+async function returnToShell() {
+  if (!win || win.isDestroyed()) return
+  if (returning) return
+  const cfg = loadCfg()
+  if (cfg.returnSplash === false) return reclaim()
+  returning = true
+  const t0 = Date.now()
+  const minMs = Number(cfg.returnMinMs) >= 0 ? Number(cfg.returnMinMs) : 1100
+  const outMs = Number(cfg.returnOutMs) >= 0 ? Number(cfg.returnOutMs) : 450
+  let lastMetrics = Date.now()
+  const cover = () => {                                // the display mode changed underneath us: keep covering the whole screen
+    lastMetrics = Date.now()
+    if (returnWin && !returnWin.isDestroyed()) returnWin.setBounds(screen.getPrimaryDisplay().bounds)
+  }
+  try {
+    const r = createReturnWin()
+    hideOverlay()
+    r.setBounds(screen.getPrimaryDisplay().bounds)
+    r.setAlwaysOnTop(true, 'screen-saver')
+    screen.on('display-metrics-changed', cover)
+    r.webContents.send('return:start', { outMs })
+    r.showInactive()
+    // Bring the shell up BEHIND the splash (no fade: the splash is hiding the switch).
+    raiseShell({ fade: false })
+    win.webContents.send('shell:returned')
+    sys.status().catch(() => {})
+    // Wait until it is genuinely ready: in front, fullscreen, display mode settled, long enough for the intro to play.
+    let tries = 0
+    while (Date.now() - t0 < 7000) {
+      await sleep(100)
+      if (!win || win.isDestroyed()) break
+      if (win.isFocused() && win.isFullScreen() && Date.now() - lastMetrics > 450 && Date.now() - t0 >= minMs) break
+      if (!win.isFocused() && ++tries % 8 === 0) bridge.focus(hwndOf(win))      // nudge now and then, never spam keys into the game
+    }
+    // ...and make sure the page has really painted a frame, so the reveal is never a black / stale one.
+    try { await Promise.race([win.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))'), sleep(1200)]) } catch {}
+    if (r && !r.isDestroyed()) {
+      r.webContents.send('return:end', { outMs })
+      await sleep(outMs)
+      r.hide()
+    }
+  } catch (e) {
+    console.error('[return]', e)
+    if (returnWin && !returnWin.isDestroyed()) returnWin.hide()
+  } finally {
+    screen.removeListener('display-metrics-changed', cover)
+    returning = false
+    if (win && !win.isDestroyed() && win.getOpacity() < 1) win.setOpacity(1)
+  }
+}
 
 // Custom cursors. They live in <config folder>/cursors so you can replace any of them (a .cur, or an animated .ani for loading).
 // The defaults are copied there the first time. The Windows cursors come back when Durv Software closes.
@@ -820,26 +908,10 @@ else {
       if (!IMG.test(file)) return new Response('forbidden', { status: 403 })
       return net.fetch(pathToFileURL(file).toString())
     })
-
-    
     createWindow()
     createOverlay()                  // created hidden, so the first L1 + R1 + Y is instant
-
-    // Keep shell and overlay matched to actual screen resolution when games change display mode (e.g. 720p -> 1080p)
-    screen.on('display-metrics-changed', (_e, _display, changedMetrics) => {
-      if (changedMetrics.includes('bounds') || changedMetrics.includes('scaleFactor')) {
-        if (win && !win.isDestroyed() && win.isVisible()) {
-          fitPrimaryDisplay(win, true)
-        }
-        if (overlayWin && !overlayWin.isDestroyed()) {
-          overlayWin.setBounds(screen.getPrimaryDisplay().bounds)
-        }
-      }
-    })
-
-    
     const cfg = loadCfg()
-    if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [] }, onBridge)
+    if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [], cursorSize: cfg.cursorSize }, onBridge)
   })
   app.on('window-all-closed', () => app.quit())
 }

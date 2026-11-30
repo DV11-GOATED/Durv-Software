@@ -2,10 +2,10 @@
 // ONE long-running process reads XInput for every pad, runs the global combos, drives the virtual mouse, and talks to
 // the Electron main process over stdin / stdout (one line per message). Nothing is spawned per poll.
 //
-// stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
+// stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | HOLD <home|switcher|keyboard> <0-100> / HOLD none | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
 // Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+X = on-screen keyboard | Select+LB = mouse.
 // stdin  (commands): MODE idle|mouse|nav | SHELL <hwnd> | FOCUS <hwnd> | SAVEFG | RESTOREFG | TYPE <base64 utf8> |
-//                    KEY bksp|enter|esc|tab | SWITCH | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
+//                    KEY bksp|enter|esc|tab | SWITCH | CURSORSIZE <px> | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -58,6 +58,7 @@ public class Core
     long cooldownUntil;
     long kbSince = -1; bool kbFired;       // L1 + R1 + X held: on-screen keyboard on / off
     bool swallow;
+    string progName; int progPct = -1;     // hold-progress bar state (see Progress)
 
     bool swActive; long swLast;
 
@@ -110,6 +111,19 @@ public class Core
         if (back) s.Key(VK_LSHIFT, false);
     }
 
+    // Progress for the on-screen hold bar: "HOLD <name> <0-100>" while a combo is being held (only after 120 ms, so a brief
+    // accidental press never flashes a bar), and "HOLD none" when it ends. Throttled to a handful of updates per hold.
+    void Progress(string name, long since, long need, long now)
+    {
+        long el = now - since;
+        if (name != null && el < 120) name = null;
+        int pct = name == null ? -1 : (int)Math.Min(100L, el * 100 / need);
+        if (name == progName && (name == null || (pct < 100 && Math.Abs(pct - progPct) < 4))) return;
+        progName = name; progPct = pct;
+        s.Emit(name == null ? "HOLD none" : "HOLD " + name + " " + pct);
+    }
+    void ClearProgress() { Progress(null, 0, 1, 0); }
+
     public void StartSwitcher(long now)
     {
         if (swActive) return;
@@ -142,6 +156,7 @@ public class Core
             ReleaseMouse();
             if (swActive) EndSwitcher(false, now);
             prevB = 0; ltOn = rtOn = homeWas = false; swSince = -1; swFired = false; kbSince = -1; kbFired = false;
+            ClearProgress();
             return;
         }
 
@@ -158,7 +173,7 @@ public class Core
         if (kbHeld)
         {
             if (kbSince < 0) kbSince = now;
-            if (!kbFired && now - kbSince >= comboHold && !swActive) { kbFired = true; s.Emit("KEYBOARD_TOGGLE"); }
+            if (!kbFired && now - kbSince >= comboHold && !swActive) { kbFired = true; ClearProgress(); s.Emit("KEYBOARD_TOGGLE"); }
         }
         else { kbSince = -1; kbFired = false; }
 
@@ -187,9 +202,17 @@ public class Core
         {
             homeFired = true;
             cooldownUntil = now + 1200;
-            if (s.ForegroundPid() != appPid) s.Emit("RETURN");     // Electron raises its own window (it fades it in, so it must not pop up first)
+            ClearProgress();
+            if (s.ForegroundPid() != appPid) s.Emit("RETURN");     // Electron raises its own window behind the "returning" splash
         }
         homeWas = homeHeld;
+
+        // ---- progress bar for whichever hold combo is being held ----
+        if (swActive) ClearProgress();
+        else if (homeHeld && !homeFired && now >= cooldownUntil) Progress("home", homeSince, returnHold, now);
+        else if (swHeld && !swFired) Progress("switcher", swSince, switchHold, now);
+        else if (kbHeld && !kbFired) Progress("keyboard", kbSince, comboHold, now);
+        else ClearProgress();
 
         // ---- switcher is open: it owns the pad ----
         if (swActive)
@@ -318,6 +341,7 @@ public static class Native
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INP[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadCursorFromFile(string path);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadImage(IntPtr hinst, string name, uint type, int cx, int cy, uint load);
     [DllImport("user32.dll")] public static extern bool SetSystemCursor(IntPtr h, uint id);
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, IntPtr pv, uint winIni);
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
@@ -370,6 +394,7 @@ public class WinSink : ISink
     // The Windows arrow is swapped for our own while Durv Software runs, and put back afterwards.
     // SPI_SETCURSORS reloads the user's own cursor scheme, so restoring never loses their settings.
     public bool CursorSwapped;
+    public int CursorSize = 64;          // pixels; the .cur files hold 32 / 48 / 64 / 96 / 128 / 256, so these load pixel-exact
     bool cursorHealed;
     static uint CursorId(string name)
     {
@@ -391,7 +416,11 @@ public class WinSink : ISink
         if (!cursorHealed) { cursorHealed = true; Native.SystemParametersInfo(0x0057, 0, IntPtr.Zero, 0); }   // heal anything a crashed earlier run left behind
         foreach (string p in pathList.Split('|'))
         {
-            IntPtr h = Native.LoadCursorFromFile(p.Trim());
+            string file = p.Trim();
+            // IMAGE_CURSOR = 2, LR_LOADFROMFILE = 0x10. Asking for an explicit size is what makes the cursor big and sharp
+            // (LoadCursorFromFile always gives the small system size).
+            IntPtr h = CursorSize > 0 ? Native.LoadImage(IntPtr.Zero, file, 2, CursorSize, CursorSize, 0x10) : IntPtr.Zero;
+            if (h == IntPtr.Zero) h = Native.LoadCursorFromFile(file);
             if (h == IntPtr.Zero) continue;
             if (Native.SetSystemCursor(h, id)) CursorSwapped = true;
             return;
@@ -458,6 +487,7 @@ public static class Bridge
                 case "SAVEFG": sink.SaveForeground(); break;
                 case "RESTOREFG": sink.RestoreForeground(); break;
                 case "SWITCH": core.StartSwitcher(Environment.TickCount); break;
+                case "CURSORSIZE": { int px; if (int.TryParse(arg, out px) && px >= 16 && px <= 256) sink.CursorSize = px; break; }
                 case "CURSOR":
                     if (arg.Length == 0) { sink.CursorRestore(); break; }
                     string[] cp = arg.Split(new char[] { ' ' }, 2);

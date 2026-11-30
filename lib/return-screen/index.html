@@ -1,0 +1,85 @@
+<!doctype html>
+<!--
+  ===========================================================================================================
+  RETURN SCREEN  -  yours to edit. Plain HTML / CSS / JS, no build step: save the file and hold L1+R1+L3+R3.
+  It lives in   <config folder>/return-screen/   (Settings > Open config folder). Put images, fonts etc. next to it.
+  Delete this folder to get the original back.
+
+  When you hold the "go home" combo this page is shown fullscreen over the game while Durv Software goes fullscreen
+  behind it (so a game <-> desktop resolution switch happens out of sight). Two hooks tell you what is going on:
+
+      durvReturn.onStart(() => { ... })        the screen was just shown  -> play your intro
+      durvReturn.onEnd(({ outMs }) => { ... }) Durv Software is ready      -> play your outro; the window is
+                                                                              hidden `outMs` milliseconds later
+  Settings (config.json):  "returnSplash": true | false      "returnMinMs": 1100 (shortest it stays up)
+                           "returnOutMs": 450 (how long the outro gets)
+  ===========================================================================================================
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Returning to Durv Software</title>
+<style>
+  :root { --accent: #7aa8ff; --bg1: #05050b; --bg2: #14142e; --out: 450ms; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg1); cursor: none; user-select: none;
+               font-family: "Segoe UI", system-ui, sans-serif; color: #fff; }
+
+  /* the whole scene is opaque from the first frame, so the game / desktop never shows through */
+  #scene { position: fixed; inset: 0; display: grid; place-items: center;
+           background: radial-gradient(ellipse at 50% 42%, var(--bg2) 0%, var(--bg1) 72%); transition: opacity var(--out) ease; }
+  body.out #scene { opacity: 0; }
+
+  /* drifting light */
+  .glow { position: absolute; width: 60vmin; height: 60vmin; border-radius: 50%; filter: blur(60px); opacity: .0;
+          background: radial-gradient(circle, color-mix(in srgb, var(--accent) 55%, transparent), transparent 70%); }
+  body.in .glow { animation: pulse 3.2s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: .28; transform: scale(.92); } 50% { opacity: .55; transform: scale(1.08); } }
+
+  .stack { position: relative; display: grid; justify-items: center; gap: 3.2vmin; }
+  .emblem { width: 22vmin; height: 22vmin; opacity: 0; transform: scale(.7) rotate(-25deg); filter: drop-shadow(0 0 2.5vmin color-mix(in srgb, var(--accent) 70%, transparent)); }
+  body.in .emblem { animation: emblemIn .8s cubic-bezier(.2, .9, .2, 1) forwards, spin 14s linear .8s infinite; }
+  @keyframes emblemIn { to { opacity: 1; transform: scale(1) rotate(0); } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .title { font-size: 3.1vmin; letter-spacing: .5em; text-indent: .5em; text-transform: uppercase; font-weight: 300; opacity: 0; transform: translateY(1.5vmin); }
+  body.in .title { animation: rise .7s ease .25s forwards; }
+  .sub { font-size: 1.9vmin; letter-spacing: .18em; text-indent: .18em; opacity: 0; color: rgba(255,255,255,.55); }
+  body.in .sub { animation: rise .7s ease .45s forwards; }
+  @keyframes rise { to { opacity: 1; transform: none; } }
+
+  .bar { position: relative; width: 30vmin; height: .55vmin; border-radius: 1vmin; background: rgba(255,255,255,.12); overflow: hidden; opacity: 0; }
+  body.in .bar { animation: rise .6s ease .6s forwards; }
+  .bar i { position: absolute; inset: 0 auto 0 -40%; width: 40%; border-radius: inherit;
+           background: linear-gradient(90deg, transparent, var(--accent), transparent); }
+  body.in .bar i { animation: slide 1.15s ease-in-out infinite; }
+  @keyframes slide { to { inset-inline-start: 100%; } }
+</style>
+</head>
+<body>
+  <div id="scene">
+    <div class="glow"></div>
+    <div class="stack">
+      <img class="emblem" src="emblem.png" alt="">
+      <div class="title">Durv Software</div>
+      <div class="sub">Returning</div>
+      <div class="bar"><i></i></div>
+    </div>
+  </div>
+
+<script>
+  const play = () => {                                   // restart the animations every time the screen is shown
+    document.body.classList.remove('in', 'out')
+    void document.body.offsetWidth
+    document.body.classList.add('in')
+  }
+  const api = window.durvReturn
+  if (api) {
+    api.onStart(play)
+    api.onEnd(({ outMs }) => { document.documentElement.style.setProperty('--out', (outMs || 450) + 'ms'); document.body.classList.add('out') })
+  } else {
+    play()                                               // opened in a normal browser: just preview the intro
+  }
+</script>
+</body>
+</html>

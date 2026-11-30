@@ -4,17 +4,42 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence } from 'framer-motion'
 import { KeyboardView, buildRows, moveKey } from './Keyboard'
-import { Toast } from './ui'
+import { Toast, glass, grad } from './ui'
 import { applyTheme, DEFAULT_THEME } from './theme'
 
 const FRESH_KB = { title: 'Type into the app', value: '', mask: false, show: false, layer: 'abc', r: 1, c: 0 }
 const KEYMAP = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'confirm', Escape: 'back', x: 'x', y: 'y', m: 'start' }
 const tail = (v) => v.slice(-28)
 
+// The little "keep holding" card: it fills as you hold a combo, and the action happens when it is full.
+const HOLD_TEXT = {
+  home: ['Return to Durv Software?', 'Keep holding  L1 + R1 + L3 + R3'],
+  switcher: ['Switch window', 'Keep holding  L2 + R2 + L3 + R3'],
+  keyboard: ['On-screen keyboard', 'Keep holding  L1 + R1 + X'],
+}
+function HoldCard({ hold }) {
+  const [title, sub] = HOLD_TEXT[hold.name] || ['Keep holding', '']
+  return (
+    <div className="absolute inset-x-0 bottom-16 z-40 grid place-items-center">
+      <div className={`w-[600px] rounded-3xl px-9 py-6 ${glass}`}>
+        <div className="flex items-baseline justify-between">
+          <div className="text-[26px] font-semibold">{title}</div>
+          <div className="text-xl tabular-nums text-white/60">{Math.min(100, hold.pct)}%</div>
+        </div>
+        <div className="mt-1 text-lg text-white/55">{sub}</div>
+        <div className="mt-4 h-3.5 overflow-hidden rounded-full bg-white/15">
+          <div className="h-full rounded-full" style={{ width: `${Math.min(100, hold.pct)}%`, background: grad(100), transition: 'width 110ms linear', boxShadow: '0 0 18px rgb(var(--p) / .6)' }} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function OverlayApp() {
   const [view, setView] = useState('hidden')          // hidden | keyboard | hud
   const [kb, setKb] = useState(FRESH_KB)
   const [toast, setToast] = useState(null)
+  const [hold, setHold] = useState(null)             // { name, pct } while a hold combo is being held
   const [vp, setVp] = useState({ w: window.innerWidth, h: window.innerHeight })
   const toastTimer = useRef()
 
@@ -51,10 +76,13 @@ export default function OverlayApp() {
     const theme = () => window.shell.boot().then((b) => applyTheme({ ...DEFAULT_THEME, ...b.theme })).catch(() => {})
     theme()
     window.shell.onHud(notify)
+    window.shell.onHold(setHold)
     window.shell.onNav((n) => navRef.current(n))
     window.shell.onOverlayShow((d) => {
       if (d.view === 'keyboard') { setKb(FRESH_KB); setView('keyboard'); theme() }
       else if (d.view === 'hud') { setView('hud'); if (d.text) notify(d.text) }
+      else if (d.view === 'hold') { setView('hold'); setHold(null) }
+      else { setView('hidden'); setHold(null) }                  // hidden: forget everything, so the next show starts clean
     })
     const onKey = (e) => { const n = KEYMAP[e.key]; if (n) { e.preventDefault(); navRef.current(n) } }     // keyboard for development
     const f = () => setVp({ w: window.innerWidth, h: window.innerHeight })
@@ -69,6 +97,7 @@ export default function OverlayApp() {
       <AnimatePresence>
         {view === 'keyboard' && <KeyboardView key="kb" m={kb} dock hint="A type  ·  X delete  ·  Y space  ·  Start enter  ·  B close  ·  L1 + R1 + X hide" />}
       </AnimatePresence>
+      {hold && <HoldCard hold={hold} />}
       <Toast t={toast} />
     </div>
   )
