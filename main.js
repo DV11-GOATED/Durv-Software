@@ -51,9 +51,10 @@ const DEFAULT_CONFIG = {
   sort: 'recent',               // recent | playtime | name
   startupAnimation: true,
   startupSound: true,
-  inputBridge: true,              // background controller reader: L2+R2+L3+R3 switcher, L1+R1+L3+R3 home, L1+R1+Y in-game menu, Controller Mouse
+  inputBridge: true,              // background controller reader: L2+R2+L3+R3 switcher, L1+R1+L3+R3 home, L1+R1+X keyboard, Controller Mouse
   returnHoldMs: 700,              // hold L1 + R1 + L3 + R3 this long to jump back to Durv Software
-  overlayHoldMs: 500,             // hold L1 + R1 + Y this long to open the in-game menu
+  overlayHoldMs: 500,             // hold L1 + R1 + X this long to show / hide the on-screen keyboard
+  customCursor: true,             // swap the Windows cursors for the ones in the config folder's cursors/ folder while Durv Software runs
   bridgeDebug: false,             // true = bridge.log also records every button press the helper sees
   switcherHoldMs: 500,            // hold L2 + R2 + L3 + R3 this long to open the Alt+Tab switcher
   minimizeOnLaunch: false,        // true = minimize the shell when a game's window appears (default: leave it fullscreen behind the game)
@@ -286,50 +287,66 @@ function createWindow() {
 }
 
 // Bring the shell back over whatever is running (game ended, hold L1+R1+L3+R3, second launch of the exe).
-function reclaim() {
+// Smooth: the window is raised while fully transparent (so it can't pop in), then faded in. The running game is never touched.
+let fadeTimer = null
+function raiseShell({ fade = true } = {}) {
   if (!win || win.isDestroyed()) return
-  hideOverlay({ restore: false })
+  clearInterval(fadeTimer)
+  const doFade = fade && (!win.isFocused() || win.isMinimized())       // already in front: nothing to fade
+  if (doFade) win.setOpacity(0)
   if (win.isMinimized()) win.restore()
   win.setAlwaysOnTop(true); win.show(); win.focus(); win.webContents.focus()
   bridge.focus(hwndOf(win))
   if (!win.isFullScreen()) win.setFullScreen(true)
-  setTimeout(() => win && !win.isDestroyed() && win.setAlwaysOnTop(false), 600)
+  setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false) }, 700)
+  if (!doFade) return
+  const t0 = Date.now() + 90                                          // let Windows put the window in front before it appears
+  fadeTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) return clearInterval(fadeTimer)
+    const k = (Date.now() - t0) / 280
+    if (k < 0) return
+    win.setOpacity(1 - Math.pow(1 - Math.min(1, k), 3))                // ease-out
+    if (k >= 1) { win.setOpacity(1); clearInterval(fadeTimer) }
+  }, 16)
+  setTimeout(() => { if (win && !win.isDestroyed()) win.setOpacity(1) }, 1200)     // safety net: never stay see-through
+}
+
+function reclaim() {
+  if (!win || win.isDestroyed()) return
+  hideOverlay()
+  raiseShell()
   win.webContents.send('shell:returned')
   sys.status().catch(() => {})
 }
 
-// Same as reclaim() but silent: used after we start a music app so its window doesn't keep the shell hidden.
-function bringBack() {
-  if (!win || win.isDestroyed()) return
-  if (win.isMinimized()) win.restore()
-  win.setAlwaysOnTop(true); win.show(); win.focus(); win.webContents.focus()
-  bridge.focus(hwndOf(win))
-  setTimeout(() => win && !win.isDestroyed() && win.setAlwaysOnTop(false), 600)
-}
+// Same, but silent: used after we start a music app so its window doesn't keep the shell hidden.
+function bringBack() { raiseShell() }
 
-// ---------- in-game overlay + Controller Mouse ----------
-// A second, transparent, always-on-top window that holds the Quick Menu (and the on-screen keyboard) over whatever is
-// running. Its input does NOT come from the page's Gamepad API (that stops when a game has focus) but from the bridge.
+// ---------- Controller Mouse + on-screen keyboard ----------
+// A transparent, click-through, NEVER-focused window that shows the on-screen keyboard (and small toasts such as
+// "Controller Mouse: On") over whatever is running. Because it never takes focus, typing goes to the app underneath.
+// Its input does not come from the page's Gamepad API (silent while a game has focus) but from the input bridge.
 let overlayWin = null
-let overlayView = 'hidden'          // hidden | quick | keyboard | hud
+let overlayView = 'hidden'          // hidden | keyboard | hud
 let overlayTimer = null
 let mouseOn = false
 
 const toBoth = (ch, ...args) => { for (const w of [win, overlayWin]) if (w && !w.isDestroyed()) w.webContents.send(ch, ...args) }
-// nav: overlay or keyboard open (d-pad goes to them) | mouse: Controller Mouse | idle: only the global combos
-const syncMode = () => bridge.setMode(overlayView === 'quick' || overlayView === 'keyboard' ? 'nav' : mouseOn ? 'mouse' : 'idle')
+// nav: keyboard open (d-pad goes to it) | mouse: Controller Mouse | idle: only the global combos
+const syncMode = () => bridge.setMode(overlayView === 'keyboard' ? 'nav' : mouseOn ? 'mouse' : 'idle')
 
 function createOverlay() {
   if (overlayWin && !overlayWin.isDestroyed()) return overlayWin
   const b = screen.getPrimaryDisplay().bounds
   overlayWin = new BrowserWindow({
     x: b.x, y: b.y, width: b.width, height: b.height,
-    transparent: true, frame: false, alwaysOnTop: true, skipTaskbar: true, focusable: true,
+    transparent: true, frame: false, alwaysOnTop: true, skipTaskbar: true, focusable: false,
     resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false, hasShadow: false,
     show: false, backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   })
   overlayWin.setAlwaysOnTop(true, 'screen-saver')       // above borderless / windowed games without minimizing them
+  overlayWin.setIgnoreMouseEvents(true)
   overlayWin.hide()
   if (isDev) overlayWin.loadURL('http://localhost:5173/#overlay')
   else overlayWin.loadFile(path.join(__dirname, 'dist', 'index.html'), { hash: 'overlay' })
@@ -337,47 +354,37 @@ function createOverlay() {
   return overlayWin
 }
 
-function showOverlay(view = 'quick') {
+function showOverlay(view) {
   const o = createOverlay()
   clearTimeout(overlayTimer)
-  const interactive = view === 'quick'                  // the quick menu takes focus; the keyboard / HUD must not (typing goes to the app)
-  if (overlayView === 'hidden' || overlayView === 'hud') bridge.saveForeground()   // remember the game so focus can be handed straight back
-  else if (view === 'keyboard' && overlayView === 'quick') bridge.restoreForeground()
   o.setBounds(screen.getPrimaryDisplay().bounds)
   o.setAlwaysOnTop(true, 'screen-saver')
-  o.setFocusable(interactive)
-  o.setIgnoreMouseEvents(!interactive)
   overlayView = view
   syncMode()
   o.webContents.send('overlay:show', { view, mouse: mouseOn })
-  if (interactive) { o.show(); o.moveTop(); o.focus(); o.webContents.focus(); bridge.focus(hwndOf(o)) }
-  else o.showInactive()
+  o.showInactive()                                      // shown WITHOUT taking focus
 }
 
-function hideOverlay(opt = {}) {
+function hideOverlay() {
   clearTimeout(overlayTimer)
   if (overlayView === 'hidden') return
-  const was = overlayView
   overlayView = 'hidden'
   syncMode()
-  if (overlayWin && !overlayWin.isDestroyed()) { overlayWin.setIgnoreMouseEvents(true); overlayWin.hide() }
-  if (opt.restore !== false && was !== 'hud') bridge.restoreForeground()   // hand OS focus straight back to the game
+  if (overlayWin && !overlayWin.isDestroyed()) overlayWin.hide()
 }
 
-const toggleOverlay = () => (overlayView === 'hidden' ? showOverlay('quick') : hideOverlay())
-
-// Brief, click-through, non-focusable indicator (e.g. "Controller Mouse: On").
+// Brief toast (e.g. "Controller Mouse: On") that never blocks clicks or steals focus.
 function hud(text) {
   if (win && !win.isDestroyed() && win.isFocused()) return win.webContents.send('hud', text)
-  if (overlayView === 'quick' || overlayView === 'keyboard') return overlayWin && overlayWin.webContents.send('hud', text)
+  if (overlayView === 'keyboard') return overlayWin && overlayWin.webContents.send('hud', text)
   const o = createOverlay()
-  if (overlayView === 'hidden') { o.setBounds(screen.getPrimaryDisplay().bounds); o.setAlwaysOnTop(true, 'screen-saver'); o.setFocusable(false); o.setIgnoreMouseEvents(true) }
+  if (overlayView === 'hidden') { o.setBounds(screen.getPrimaryDisplay().bounds); o.setAlwaysOnTop(true, 'screen-saver') }
   overlayView = 'hud'
   syncMode()
   o.webContents.send('overlay:show', { view: 'hud', text, mouse: mouseOn })
   o.showInactive()
   clearTimeout(overlayTimer)
-  overlayTimer = setTimeout(() => { if (overlayView === 'hud') hideOverlay({ restore: false }) }, 1800)
+  overlayTimer = setTimeout(() => { if (overlayView === 'hud') hideOverlay() }, 1800)
 }
 
 function setMouse(on) {
@@ -390,25 +397,41 @@ function setMouse(on) {
 
 function onBridge(line) {
   if (line === 'BRIDGE_FAILED') hud('Controller shortcuts unavailable. See bridge.log in the config folder.')
-  else if (line === 'RETURN') reclaim()                              // the bridge has already put the window in front
-  else if (line === 'OVERLAY') toggleOverlay()
+  else if (line === 'RETURN') reclaim()
   else if (line === 'MOUSE_TOGGLE') setMouse(!mouseOn)
-  else if (line === 'KEYBOARD') { if (overlayView !== 'keyboard') showOverlay('keyboard') }
-  else if (line === 'SWITCH_START') hideOverlay({ restore: false })
+  else if (line === 'KEYBOARD') { if (overlayView !== 'keyboard') showOverlay('keyboard') }            // X while Controller Mouse is on
+  else if (line === 'KEYBOARD_TOGGLE') { if (overlayView === 'keyboard') hideOverlay(); else showOverlay('keyboard') }   // hold L1 + R1 + X
+  else if (line === 'SWITCH_START') hideOverlay()
   else if (line.startsWith('NAV ')) {
-    if ((overlayView === 'quick' || overlayView === 'keyboard') && overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:nav', line.slice(4))
+    if (overlayView === 'keyboard' && overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:nav', line.slice(4))
   }
 }
 
-ipcMain.handle('overlay:toggle', () => { toggleOverlay(); return overlayView })
 ipcMain.handle('overlay:hide', () => { hideOverlay(); return true })
-ipcMain.handle('overlay:keyboard', () => { showOverlay('keyboard'); return true })
-ipcMain.handle('overlay:switcher', () => { hideOverlay(); setTimeout(() => bridge.switcher(), 250); return true })
-ipcMain.handle('overlay:home', () => { reclaim(); return true })
 ipcMain.handle('mouse:get', () => mouseOn)
 ipcMain.handle('mouse:toggle', () => setMouse(!mouseOn))
 ipcMain.handle('kb:type', (_e, text) => { bridge.type(String(text).slice(0, 64)); return true })
 ipcMain.handle('kb:key', (_e, k) => { if (['bksp', 'enter', 'esc', 'tab'].includes(k)) bridge.key(k); return true })
+
+// Custom cursors. They live in <config folder>/cursors so you can replace any of them (a .cur, or an animated .ani for loading).
+// The defaults are copied there the first time. The Windows cursors come back when Durv Software closes.
+const CURSORS = [                   // [Windows cursor, files to try in order]
+  ['arrow', ['arrow.cur']], ['hand', ['hand.cur']], ['ibeam', ['ibeam.cur']],
+  ['wait', ['loading.ani', 'loading.cur']], ['working', ['loading.ani', 'loading.cur']],
+]
+function cursorFiles() {
+  try {
+    const dir = path.join(dataDir(), 'cursors')
+    fs.mkdirSync(dir, { recursive: true })
+    for (const f of ['arrow.cur', 'hand.cur', 'ibeam.cur', 'loading.ani', 'loading.cur']) {
+      const dst = path.join(dir, f)
+      if (!fs.existsSync(dst)) fs.writeFileSync(dst, fs.readFileSync(path.join(__dirname, 'lib', 'cursors', f)))
+    }
+    return CURSORS
+      .map(([name, files]) => ({ name, paths: files.map((f) => path.join(dir, f)).filter((p) => fs.existsSync(p)).join('|') }))
+      .filter((c) => c.paths)
+  } catch { return [] }
+}
 
 // Is a URL scheme (e.g. com.epicgames.launcher) actually registered in Windows?
 const protocolRegistered = (scheme) => new Promise((res) =>
@@ -774,7 +797,7 @@ else {
     createWindow()
     createOverlay()                  // created hidden, so the first L1 + R1 + Y is instant
     const cfg = loadCfg()
-    if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug }, onBridge)
+    if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [] }, onBridge)
   })
   app.on('window-all-closed', () => app.quit())
 }
