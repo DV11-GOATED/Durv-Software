@@ -2,10 +2,10 @@
 // ONE long-running process reads XInput for every pad, runs the global combos, drives the virtual mouse, and talks to
 // the Electron main process over stdin / stdout (one line per message). Nothing is spawned per poll.
 //
-// stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | RETURN | OVERLAY | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
-// Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+Y = in-game menu | Select+LB = mouse.
+// stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
+// Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+X = on-screen keyboard | Select+LB = mouse.
 // stdin  (commands): MODE idle|mouse|nav | SHELL <hwnd> | FOCUS <hwnd> | SAVEFG | RESTOREFG | TYPE <base64 utf8> |
-//                    KEY bksp|enter|esc|tab | SWITCH | QUIT
+//                    KEY bksp|enter|esc|tab | SWITCH | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -56,7 +56,7 @@ public class Core
     long swSince = -1; bool swFired;
     long homeSince; bool homeFired;
     long cooldownUntil;
-    long ovSince = -1; bool ovFired;       // L1 + R1 + Y held: in-game overlay
+    long kbSince = -1; bool kbFired;       // L1 + R1 + X held: on-screen keyboard on / off
     bool swallow;
 
     bool swActive; long swLast;
@@ -141,7 +141,7 @@ public class Core
         {
             ReleaseMouse();
             if (swActive) EndSwitcher(false, now);
-            prevB = 0; ltOn = rtOn = homeWas = false; swSince = -1; swFired = false; ovSince = -1; ovFired = false;
+            prevB = 0; ltOn = rtOn = homeWas = false; swSince = -1; swFired = false; kbSince = -1; kbFired = false;
             return;
         }
 
@@ -152,15 +152,15 @@ public class Core
         rtOn = rtOn ? p.RT > TRIG_OFF : p.RT > TRIG_ON;
         bool selHeld = (b & BACK) != 0;
 
-        // ---- L1 + R1 + Y, held: in-game overlay (triggers and sticks must be up, so it never fights the home / switcher combos) ----
-        const int OVERLAY_COMBO = LB | RB | BTN_Y;
-        bool ovHeld = (b & OVERLAY_COMBO) == OVERLAY_COMBO && !ltOn && !rtOn && (b & (THUMB_L | THUMB_R)) == 0 && !selHeld;
-        if (ovHeld)
+        // ---- L1 + R1 + X, held: on-screen keyboard on / off (triggers and sticks must be up, so it never fights the home / switcher combos) ----
+        const int KEYBOARD_COMBO = LB | RB | BTN_X;
+        bool kbHeld = (b & KEYBOARD_COMBO) == KEYBOARD_COMBO && !ltOn && !rtOn && (b & (THUMB_L | THUMB_R)) == 0 && !selHeld;
+        if (kbHeld)
         {
-            if (ovSince < 0) ovSince = now;
-            if (!ovFired && now - ovSince >= comboHold && !swActive) { ovFired = true; s.Emit("OVERLAY"); }
+            if (kbSince < 0) kbSince = now;
+            if (!kbFired && now - kbSince >= comboHold && !swActive) { kbFired = true; s.Emit("KEYBOARD_TOGGLE"); }
         }
-        else { ovSince = -1; ovFired = false; }
+        else { kbSince = -1; kbFired = false; }
 
         // ---- Select + LB: virtual mouse on/off ----
         if (selHeld && (b & LB) != 0 && (pressed & (BACK | LB)) != 0 && !swActive) s.Emit("MOUSE_TOGGLE");
@@ -187,7 +187,7 @@ public class Core
         {
             homeFired = true;
             cooldownUntil = now + 1200;
-            if (s.ForegroundPid() != appPid) { s.TakeShell(); s.Emit("RETURN"); }
+            if (s.ForegroundPid() != appPid) s.Emit("RETURN");     // Electron raises its own window (it fades it in, so it must not pop up first)
         }
         homeWas = homeHeld;
 
@@ -262,7 +262,7 @@ public class Core
         if ((released & BTN_A) != 0 && leftDown) { s.MouseButton(0, false); leftDown = false; }
         if ((pressed & BTN_B) != 0 && !rightDown) { s.MouseButton(1, true); rightDown = true; }
         if ((released & BTN_B) != 0 && rightDown) { s.MouseButton(1, false); rightDown = false; }
-        if ((pressed & BTN_X) != 0) s.Emit("KEYBOARD");
+        if ((pressed & BTN_X) != 0 && (b & (LB | RB)) == 0) s.Emit("KEYBOARD");    // L1+R1+X is the keyboard toggle, not a plain X
     }
 
     // ---------------- navigation forwarded to the overlay / on-screen keyboard ----------------
@@ -317,6 +317,9 @@ public static class Native
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INP[] inputs, int size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadCursorFromFile(string path);
+    [DllImport("user32.dll")] public static extern bool SetSystemCursor(IntPtr h, uint id);
+    [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, IntPtr pv, uint winIni);
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
     [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint ms);
 }
@@ -362,6 +365,43 @@ public class WinSink : ISink
         Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
         Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
         Native.SetForegroundWindow(h);
+    }
+
+    // The Windows arrow is swapped for our own while Durv Software runs, and put back afterwards.
+    // SPI_SETCURSORS reloads the user's own cursor scheme, so restoring never loses their settings.
+    public bool CursorSwapped;
+    bool cursorHealed;
+    static uint CursorId(string name)
+    {
+        switch (name)
+        {
+            case "arrow": return 32512;      // OCR_NORMAL
+            case "ibeam": return 32513;      // OCR_IBEAM  (text select)
+            case "wait": return 32514;       // OCR_WAIT   (busy)
+            case "hand": return 32649;       // OCR_HAND   (link select)
+            case "working": return 32650;    // OCR_APPSTARTING (arrow + busy)
+        }
+        return 0;
+    }
+    // pathList = candidate files separated by '|', tried in order (e.g. an animated .ani first, a plain .cur as the fallback).
+    public void CursorApply(string name, string pathList)
+    {
+        uint id = CursorId(name);
+        if (id == 0) return;
+        if (!cursorHealed) { cursorHealed = true; Native.SystemParametersInfo(0x0057, 0, IntPtr.Zero, 0); }   // heal anything a crashed earlier run left behind
+        foreach (string p in pathList.Split('|'))
+        {
+            IntPtr h = Native.LoadCursorFromFile(p.Trim());
+            if (h == IntPtr.Zero) continue;
+            if (Native.SetSystemCursor(h, id)) CursorSwapped = true;
+            return;
+        }
+    }
+    public void CursorRestore()
+    {
+        if (!CursorSwapped) return;
+        CursorSwapped = false;
+        Native.SystemParametersInfo(0x0057, 0, IntPtr.Zero, 0);
     }
 
     public void SaveForeground()
@@ -418,6 +458,11 @@ public static class Bridge
                 case "SAVEFG": sink.SaveForeground(); break;
                 case "RESTOREFG": sink.RestoreForeground(); break;
                 case "SWITCH": core.StartSwitcher(Environment.TickCount); break;
+                case "CURSOR":
+                    if (arg.Length == 0) { sink.CursorRestore(); break; }
+                    string[] cp = arg.Split(new char[] { ' ' }, 2);
+                    if (cp.Length == 2) sink.CursorApply(cp[0].ToLowerInvariant(), cp[1]);
+                    break;
                 case "TYPE":
                     try { sink.TypeText(Encoding.UTF8.GetString(Convert.FromBase64String(arg))); } catch (FormatException) { }
                     break;
@@ -500,7 +545,7 @@ public static class Bridge
             }
             Thread.Sleep(mode == "idle" ? 33 : 8);                         // ~30 polls/s when idle, ~125/s while the mouse / menu needs it
         }
-        lock (gate) { core.Shutdown(); }
+        lock (gate) { core.Shutdown(); sink.CursorRestore(); }
         try { Native.timeEndPeriod(1); } catch (Exception) { }
     }
 }
