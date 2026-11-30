@@ -820,8 +820,24 @@ else {
       if (!IMG.test(file)) return new Response('forbidden', { status: 403 })
       return net.fetch(pathToFileURL(file).toString())
     })
+
+    
     createWindow()
     createOverlay()                  // created hidden, so the first L1 + R1 + Y is instant
+
+    // Keep shell and overlay matched to actual screen resolution when games change display mode (e.g. 720p -> 1080p)
+    screen.on('display-metrics-changed', (_e, _display, changedMetrics) => {
+      if (changedMetrics.includes('bounds') || changedMetrics.includes('scaleFactor')) {
+        if (win && !win.isDestroyed() && win.isVisible()) {
+          fitPrimaryDisplay(win, true)
+        }
+        if (overlayWin && !overlayWin.isDestroyed()) {
+          overlayWin.setBounds(screen.getPrimaryDisplay().bounds)
+        }
+      }
+    })
+
+    
     const cfg = loadCfg()
     if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [] }, onBridge)
   })
