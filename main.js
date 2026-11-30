@@ -286,29 +286,55 @@ function createWindow() {
   isDev ? win.loadURL('http://localhost:5173') : win.loadFile(path.join(__dirname, 'dist', 'index.html'))
 }
 
-// Bring the shell back over whatever is running (game ended, hold L1+R1+L3+R3, second launch of the exe).
-// Smooth: the window is raised while fully transparent (so it can't pop in), then faded in. The running game is never touched.
+// Syncs a window to the current primary display resolution (fixes 720p -> 1080p fullscreen crop)
+function fitPrimaryDisplay(w, forceFullScreen = false) {
+  if (!w || w.isDestroyed()) return
+  const b = screen.getPrimaryDisplay().bounds
+  if (forceFullScreen && w.isFullScreen()) {
+    w.setFullScreen(false)
+  }
+  w.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height })
+  if (forceFullScreen) {
+    w.setFullScreen(true)
+  }
+}
+
 let fadeTimer = null
 function raiseShell({ fade = true } = {}) {
   if (!win || win.isDestroyed()) return
   clearInterval(fadeTimer)
-  const doFade = fade && (!win.isFocused() || win.isMinimized())       // already in front: nothing to fade
+  const doFade = fade && (!win.isFocused() || win.isMinimized())
   if (doFade) win.setOpacity(0)
   if (win.isMinimized()) win.restore()
-  win.setAlwaysOnTop(true); win.show(); win.focus(); win.webContents.focus()
+
+  // 1. Force Windows to exit the game's 720p Exclusive Fullscreen BEFORE showing the shell
+  win.setAlwaysOnTop(true)
+  win.show()
+  win.focus()
+  win.webContents.focus()
   bridge.focus(hwndOf(win))
-  if (!win.isFullScreen()) win.setFullScreen(true)
-  setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false) }, 700)
+
+  // 2. Wait briefly for the GPU to snap back from 720p -> 1080p, then re-lock fullscreen bounds
+  const syncAndReveal = () => {
+    if (!win || win.isDestroyed()) return
+    fitPrimaryDisplay(win, true)
+  }
+  setTimeout(syncAndReveal, 160)
+  setTimeout(syncAndReveal, 450)   // second pass catches slower monitor/driver mode switches
+
+  setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false) }, 800)
+
   if (!doFade) return
-  const t0 = Date.now() + 90                                          // let Windows put the window in front before it appears
+  // 3. Delay the fade-in slightly (220ms instead of 90ms) so the 720p top-left frame stays invisible
+  const t0 = Date.now() + 220
   fadeTimer = setInterval(() => {
     if (!win || win.isDestroyed()) return clearInterval(fadeTimer)
     const k = (Date.now() - t0) / 280
     if (k < 0) return
-    win.setOpacity(1 - Math.pow(1 - Math.min(1, k), 3))                // ease-out
+    win.setOpacity(1 - Math.pow(1 - Math.min(1, k), 3))
     if (k >= 1) { win.setOpacity(1); clearInterval(fadeTimer) }
   }, 16)
-  setTimeout(() => { if (win && !win.isDestroyed()) win.setOpacity(1) }, 1200)     // safety net: never stay see-through
+  setTimeout(() => { if (win && !win.isDestroyed()) win.setOpacity(1) }, 1400)
 }
 
 function reclaim() {
