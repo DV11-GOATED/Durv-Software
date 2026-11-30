@@ -361,12 +361,27 @@ export default function Dashboard() {
 
   // Quick menu
   const quickIds = ['volume', 'music', 'mouse', 'wifi', 'bluetooth', ...(st.brightness?.supported ? ['brightness'] : []), 'shortcuts']
+  // One volume step. At the top you hear a bright "ding", at the bottom a low "thud" (rate-limited in sfx.js).
+  const volumeStep = (d, flash) => {
+    const next = clamp(st.volume + d * 5, 0, 100)
+    if (next !== st.volume) sys.setVolume(next)
+    if (d > 0 && next === 100) sfx.max()
+    else if (d < 0 && next === 0) sfx.min()
+    else sfx.move()
+    if (flash) flashVol()
+  }
   const quickAdjust = (dir) => {
     const id = quickIds[modal.sel], d = dir === 'right' ? 1 : -1
-    if (id === 'volume') { if (st.volume !== null) sys.setVolume(st.volume + d * 5); else sys.volKey(d > 0 ? 'up' : 'down', 2) }
-    if (id === 'brightness') sys.setBrightness(st.brightness.value + d * 5)
-    if (id === 'music' && music.media.active) music.command(d > 0 ? 'next' : 'prev')
-    if (id === 'shortcuts') setModal((m) => ({ ...m, sc: clamp((m.sc ?? 0) + d, 0, 2) }))
+    if (id === 'volume') { if (st.volume !== null) volumeStep(d, false); else { sfx.move(); sys.volKey(d > 0 ? 'up' : 'down', 2) } }
+    if (id === 'brightness') {
+      const n = clamp(st.brightness.value + d * 5, 0, 100)
+      if (n !== st.brightness.value) { sfx.move(); sys.setBrightness(n) }
+    }
+    if (id === 'music' && music.media.active) { sfx.move(); music.command(d > 0 ? 'next' : 'prev') }
+    if (id === 'shortcuts') {
+      const n = clamp((modal.sc ?? 0) + d, 0, 2)
+      if (n !== (modal.sc ?? 0)) { sfx.move(); setModal((m) => ({ ...m, sc: n })) }
+    }
   }
   const quickConfirm = () => {
     const id = quickIds[modal.sel]
@@ -394,29 +409,46 @@ export default function Dashboard() {
     onMove: (dir) => {
       poke()
       if (splash || modal?.type === 'busy' || launching) return
-      if (pinState) { sfx.move(); return setPinState((x) => ({ ...x, sel: movePinSel(x.sel, dir) })) }
-      sfx.move()
-      if (!modal) {
-        if (focusTop) { if (dir === 'down') setFocusTop(false); return }       // profile chip: Down returns to the tiles
-        if (dir === 'up') return setFocusTop(true)
-        return setIdx((x) => clamp(x + (dir === 'right' ? 1 : dir === 'left' ? -1 : 0), 0, items.length - 1))
+      const dv = dir === 'down' ? 1 : dir === 'up' ? -1 : 0
+      const dh = dir === 'right' ? 1 : dir === 'left' ? -1 : 0
+      // The move sound only plays when the selection really moves, so the end of a menu is silent.
+      const moveSel = (max) => {
+        const n = clamp((modal.sel ?? 0) + dv, 0, max)
+        if (n === modal.sel) return
+        sfx.move(); setModal((m) => ({ ...m, sel: n }))
       }
-      if (modal.type === 'confirm') return setModal((m) => ({ ...m, sel: dir === 'left' ? 0 : dir === 'right' ? 1 : m.sel }))
-      if (modal.type === 'keyboard') return setModal((m) => moveKey(m, dir))
+      if (pinState) { const n = movePinSel(pinState.sel, dir); if (n === pinState.sel) return; sfx.move(); return setPinState((x) => ({ ...x, sel: n })) }
+      if (!modal) {
+        if (focusTop) { if (dir === 'down') { sfx.move(); setFocusTop(false) } return }       // profile chip: Down returns to the tiles
+        if (dir === 'up') { sfx.move(); return setFocusTop(true) }
+        const n = clamp(idx + dh, 0, items.length - 1)
+        if (n === idx) return
+        sfx.move(); return setIdx(n)
+      }
+      if (modal.type === 'confirm') {
+        const n = dir === 'left' ? 0 : dir === 'right' ? 1 : modal.sel
+        if (n === modal.sel) return
+        sfx.move(); return setModal((m) => ({ ...m, sel: n }))
+      }
+      if (modal.type === 'keyboard') {
+        const n = moveKey(modal, dir)
+        if (n.r === modal.r && n.c === modal.c) return
+        sfx.move(); return setModal((m) => moveKey(m, dir))
+      }
       if (modal.type === 'appearance') {
-        if (dir === 'up' || dir === 'down') return setModal((m) => ({ ...m, sel: clamp(m.sel + (dir === 'down' ? 1 : -1), 0, APPEARANCE_ROWS - 1) }))
-        return adjust(modal.sel, dir)
+        if (dv) return moveSel(APPEARANCE_ROWS - 1)
+        sfx.move(); return adjust(modal.sel, dir)
       }
       if (modal.type === 'music') {
-        if (dir === 'up' || dir === 'down') return setModal((m) => ({ ...m, sel: clamp(m.sel + (dir === 'down' ? 1 : -1), 0, MUSIC_ROWS - 1) }))
-        if (modal.sel === 0) setModal((m) => ({ ...m, tsel: clamp(m.tsel + (dir === 'right' ? 1 : dir === 'left' ? -1 : 0), 0, 2) }))
+        if (dv) return moveSel(MUSIC_ROWS - 1)
+        if (modal.sel === 0) { const n = clamp(modal.tsel + dh, 0, 2); if (n !== modal.tsel) { sfx.move(); setModal((m) => ({ ...m, tsel: n })) } }
         return
       }
       if (modal.type === 'quick') {
-        if (dir === 'up' || dir === 'down') return setModal((m) => ({ ...m, sel: clamp(m.sel + (dir === 'down' ? 1 : -1), 0, quickIds.length - 1) }))
+        if (dv) return moveSel(quickIds.length - 1)
         return quickAdjust(dir)
       }
-      if (dir === 'up' || dir === 'down') setModal((m) => ({ ...m, sel: clamp(m.sel + (dir === 'down' ? 1 : -1), 0, rows.length - 1) }))
+      if (dv) moveSel(rows.length - 1)
     },
     onConfirm: () => {
       poke()
@@ -471,8 +503,7 @@ export default function Dashboard() {
     },
     onQuick: () => {
       poke()
-      if (splash || locked || modal?.type === 'busy' || modal?.type === 'pin') return
-      if (launching) return window.shell.overlayToggle()      // game starting: the quick menu opens as the overlay window instead of being blocked
+      if (splash || locked || launching || modal?.type === 'busy' || modal?.type === 'pin') return
       sfx.ok()
       if (modal?.type === 'quick') return setModal(null)
       sys.refresh(); sys.refreshPad(); music.refresh()
@@ -482,7 +513,7 @@ export default function Dashboard() {
       poke()
       if (splash || locked || launching || modal) return
       if (st.volume === null) return sys.volKey(d > 0 ? 'up' : 'down', 2)     // can't read the level: use the media keys
-      sys.setVolume(st.volume + d * 5); sfx.move(); flashVol()
+      volumeStep(d, true)
     },
   })
 

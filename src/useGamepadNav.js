@@ -3,6 +3,9 @@ import { useEffect, useRef, useState } from 'react'
 const DEADZONE = 0.55, FIRST_DELAY = 380, REPEAT = 130
 const DIRS = ['up', 'down', 'left', 'right']
 const REPEATING = [...DIRS, 'lb', 'rb']
+// Single-button actions wait this long (ms) for a second button before firing, so a combo such as Select+LB never also
+// lowers the volume. A and B (and the d-pad) fire at once, so menus stay snappy.
+const GRACE = { lb: 130, rb: 130, x: 90, y: 90, start: 90 }
 const HANDLER = { confirm: 'onConfirm', back: 'onBack', y: 'onY', x: 'onX', start: 'onStart', quick: 'onQuick' }
 const KEYMAP = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Enter: 'confirm', Escape: 'back', y: 'y', x: 'x', m: 'start', q: 'quick', '[': 'lb', ']': 'rb' }
 
@@ -14,6 +17,7 @@ const KEYMAP = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight
  * `paused: true` silences everything (Controller Mouse is driving the cursor instead).
  * Select/View is a chord prefix (Select+LB is a global combo), so it fires onQuick on RELEASE, and only if no other
  * button was pressed while it was held. The Guide/PS button still fires immediately.
+ * Two or more buttons held together are a COMBO: none of them fires its own action until every button is released.
  * Keyboard for dev: arrows, Enter, Esc, X, Y, M (menu), Q (quick), [ ] (bumpers).
  */
 export function useGamepadNav(handlers) {
@@ -24,7 +28,7 @@ export function useGamepadNav(handlers) {
   useEffect(() => {
     const held = {}
     let raf
-    let selDown = false, selArmed = false
+    let selDown = false, selArmed = false, block = false
     const emit = (name) => {
       const h = ref.current
       if (h.paused) return
@@ -56,15 +60,20 @@ export function useGamepadNav(handlers) {
         if (b(16)) down.add('quick')
         if (b(9)) down.add('start')
       }
+      const acts = [...down].filter((n) => !DIRS.includes(n))
+      const count = acts.length + (sel ? 1 : 0)
+      if (count >= 2) block = true                           // two buttons together = a combo, not two separate actions...
+      else if (count === 0) block = false                    // ...until everything has been let go
       if (sel) { if (!selDown) { selDown = true; selArmed = true } if (other) selArmed = false }
       else if (selDown) { selDown = false; if (selArmed) emit('quick') }
       if (sel) down.clear()                                  // nothing else acts while Select is held
+      else if (block) for (const n of acts) down.delete(n)
       for (const name of [...REPEATING, ...Object.keys(HANDLER)]) {
-        const h = held[name]
-        if (down.has(name)) {
-          if (!h) { held[name] = { start: now, last: now }; emit(name) }
-          else if (REPEATING.includes(name) && now - h.start > FIRST_DELAY && now - h.last > REPEAT) { h.last = now; emit(name) }
-        } else if (h) delete held[name]
+        let h = held[name]
+        if (!down.has(name)) { if (h) delete held[name]; continue }
+        if (!h) h = held[name] = { start: now, last: now, fired: false }
+        if (!h.fired) { if (now - h.start >= (GRACE[name] || 0)) { h.fired = true; h.last = now; emit(name) } }
+        else if (REPEATING.includes(name) && now - h.start > FIRST_DELAY && now - h.last > REPEAT) { h.last = now; emit(name) }
       }
       raf = requestAnimationFrame(tick)
     }

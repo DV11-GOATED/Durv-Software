@@ -22,8 +22,7 @@ contextBridge.exposeInMainWorld('shell', {
   cancelLaunch: call('launch:cancel'),
   onGame: (cb) => ipcRenderer.on('shell:game', (_e, ev) => cb(ev)),
   // in-game overlay, Controller Mouse, typing into other apps
-  overlayToggle: call('overlay:toggle'), overlayHide: call('overlay:hide'), overlayKeyboard: call('overlay:keyboard'),
-  overlaySwitcher: call('overlay:switcher'), overlayHome: call('overlay:home'),
+  overlayHide: call('overlay:hide'),
   mouseGet: call('mouse:get'), mouseToggle: call('mouse:toggle'),
   kbType: call('kb:type'), kbKey: call('kb:key'),
   onOverlayShow: (cb) => ipcRenderer.on('overlay:show', (_e, d) => cb(d)),
