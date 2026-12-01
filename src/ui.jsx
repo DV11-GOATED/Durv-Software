@@ -41,7 +41,7 @@ export function TileFace({ g, size, radius = 28 }) {
       {g.kind === 'settings' && <Svg><path d="M4 7h10M18 7h2M4 17h2M10 17h10" /><circle cx="16" cy="7" r="2" /><circle cx="8" cy="17" r="2" /></Svg>}
       {g.kind === 'power' && <Svg><path d="M12 3v9" /><path d="M6.4 6.4a8 8 0 1 0 11.2 0" /></Svg>}
       {!sys && !g.tile && (g.icon ? (<>
-        <img src={g.icon} alt="" className="absolute left-1/2 top-1/2 h-[60%] w-[60%] -translate-x-1/2 -translate-y-1/2 object-contain drop-shadow-[0_10px_20px_rgba(0,0,0,.55)]" />
+        <img src={g.icon} alt="" draggable={false} className="absolute inset-0 h-full w-full object-cover" />
       </>) : <span className="absolute inset-0 grid place-items-center font-semibold text-white/85" style={{ fontSize: size * 0.4 }}>{g.name[0]}</span>)}
       {g.fav && <div className="absolute right-3 top-3 grid h-8 w-8 place-items-center rounded-full bg-black/40 text-white"><StarIcon size={16} /></div>}
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-white/[0.22] via-transparent to-black/30 ring-1 ring-inset ring-white/20" style={{ borderRadius: radius }} />
