@@ -55,6 +55,7 @@ const DEFAULT_CONFIG = {
   returnHoldMs: 700,              // hold L1 + R1 + L3 + R3 this long to jump back to Durv Software
   overlayHoldMs: 500,             // hold L1 + R1 + X this long to show / hide the on-screen keyboard
   returnSplash: true,             // hold L1+R1+L3+R3 shows the editable return screen while Durv Software goes fullscreen behind it
+  returnTopMs: 3000,              // after returning, the launcher stays always-on-top this long (ms) so nothing can cover it
   returnMinMs: 1100,              // the return screen stays up at least this long (ms)
   returnOutMs: 450,               // length of its fade-out (ms)
   cursorSize: 64,                 // custom cursor size in pixels: 32, 48, 64, 96, 128 or 256 (bigger = larger and sharper)
@@ -294,16 +295,51 @@ function createWindow() {
 // Smooth: the window is raised while fully transparent (so it can't pop in), then faded in. The running game is never touched.
 let fadeTimer = null
 let returning = false                // the return splash is up
-function raiseShell({ fade = true } = {}) {
+let topTimer = null, fitTimer = null, lastFit = 0
+
+// A game that runs at another resolution (720p, say) changes the display mode. When Windows switches back, Electron's fullscreen
+// window can keep the OLD size, and the launcher ends up in one corner of the screen. So: if the window doesn't match the
+// display, re-read the display and re-enter fullscreen. (Tolerance of a few px, and at most once every 700 ms, so it can't loop.)
+const shellFits = () => {
+  if (!win || win.isDestroyed() || !win.isFullScreen()) return false
+  const d = screen.getPrimaryDisplay().bounds, b = win.getBounds()
+  return Math.abs(b.x - d.x) <= 2 && Math.abs(b.y - d.y) <= 2 && Math.abs(b.width - d.width) <= 2 && Math.abs(b.height - d.height) <= 2
+}
+function fitShell() {
+  if (!win || win.isDestroyed() || shellFits() || Date.now() - lastFit < 700) return
+  lastFit = Date.now()
+  if (win.isFullScreen()) win.setFullScreen(false)
+  win.setBounds(screen.getPrimaryDisplay().bounds)
+  win.setFullScreen(true)
+}
+
+// Always-on-top for `ms`, re-fitting to the display while it lasts, then back to normal.
+function holdOnTop(ms) {
+  clearTimeout(topTimer); clearInterval(fitTimer)
+  win.setAlwaysOnTop(true)
+  fitTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) return clearInterval(fitTimer)
+    fitShell()
+    if (!win.isFocused()) win.moveTop()
+  }, 300)
+  topTimer = setTimeout(() => {
+    clearInterval(fitTimer)
+    if (!win || win.isDestroyed()) return
+    fitShell()
+    win.setAlwaysOnTop(false)
+  }, ms)
+}
+
+function raiseShell({ fade = true, topMs } = {}) {
   if (!win || win.isDestroyed()) return
   clearInterval(fadeTimer)
   const doFade = fade && (!win.isFocused() || win.isMinimized())       // already in front: nothing to fade
   if (doFade) win.setOpacity(0)
   if (win.isMinimized()) win.restore()
-  win.setAlwaysOnTop(true); win.show(); win.focus(); win.webContents.focus()
+  win.show(); win.focus(); win.webContents.focus()
   bridge.focus(hwndOf(win))
   if (!win.isFullScreen()) win.setFullScreen(true)
-  setTimeout(() => { if (win && !win.isDestroyed()) win.setAlwaysOnTop(false) }, 700)
+  holdOnTop(topMs ?? (Number(loadCfg().returnTopMs) >= 0 ? Number(loadCfg().returnTopMs) : 3000))
   if (!doFade) return
   const t0 = Date.now() + 90                                          // let Windows put the window in front before it appears
   fadeTimer = setInterval(() => {
@@ -325,7 +361,7 @@ function reclaim() {
 }
 
 // Same, but silent: used after we start a music app so its window doesn't keep the shell hidden.
-function bringBack() { raiseShell() }
+function bringBack() { raiseShell({ topMs: 700 }) }
 
 // ---------- Controller Mouse + on-screen keyboard ----------
 // A transparent, click-through, NEVER-focused window that shows the on-screen keyboard (and small toasts such as
@@ -402,7 +438,7 @@ function setMouse(on) {
 
 function onBridge(line) {
   if (line === 'BRIDGE_FAILED') hud('Controller shortcuts unavailable. See bridge.log in the config folder.')
-  else if (line === 'RETURN') { clearHold(); returnToShell() }
+  else if (line === 'RETURN') { clearHold(true); returnToShell() }
   else if (line.startsWith('HOLD ')) { const [, name, pct] = line.split(' '); if (name === 'none') clearHold(); else showHold(name, Number(pct) || 0) }
   else if (line === 'MOUSE_TOGGLE') setMouse(!mouseOn)
   else if (line === 'KEYBOARD') { if (overlayView !== 'keyboard') showOverlay('keyboard') }            // X while Controller Mouse is on
@@ -422,7 +458,9 @@ ipcMain.handle('kb:key', (_e, k) => { if (['bksp', 'enter', 'esc', 'tab'].includ
 // ---------- hold-progress bar ----------
 // While one of the hold combos is being held, the bridge reports how far along it is and this shows a small bar
 // ("Return to Durv Software?" filling up) in the overlay window. Click-through, never takes focus.
+let holdHideTimer = null
 function showHold(name, pct) {
+  clearTimeout(holdHideTimer)                       // still holding: cancel any pending hide, so the bar never blinks
   const o = createOverlay()
   if (overlayView === 'hidden' || overlayView === 'hud') {
     clearTimeout(overlayTimer)
@@ -435,9 +473,13 @@ function showHold(name, pct) {
   }
   o.webContents.send('overlay:hold', { name, pct })
 }
-function clearHold() {
-  if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:hold', null)
-  if (overlayView === 'hold') hideOverlay()
+function clearHold(now = false) {
+  clearTimeout(holdHideTimer)
+  const done = () => {
+    if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:hold', null)
+    if (overlayView === 'hold') hideOverlay()
+  }
+  if (now) done(); else holdHideTimer = setTimeout(done, 280)   // hide a beat late: a quick re-press then just keeps the same bar
 }
 
 // ---------- return-to-home splash ----------
@@ -507,7 +549,7 @@ async function returnToShell() {
     while (Date.now() - t0 < 7000) {
       await sleep(100)
       if (!win || win.isDestroyed()) break
-      if (win.isFocused() && win.isFullScreen() && Date.now() - lastMetrics > 450 && Date.now() - t0 >= minMs) break
+      if (win.isFocused() && shellFits() && Date.now() - lastMetrics > 450 && Date.now() - t0 >= minMs) break
       if (!win.isFocused() && ++tries % 8 === 0) bridge.focus(hwndOf(win))      // nudge now and then, never spam keys into the game
     }
     // ...and make sure the page has really painted a frame, so the reveal is never a black / stale one.
@@ -909,7 +951,12 @@ else {
       return net.fetch(pathToFileURL(file).toString())
     })
     createWindow()
-    createOverlay()                  // created hidden, so the first L1 + R1 + Y is instant
+    createOverlay()                  // created hidden, so the first L1 + R1 + X is instant
+    let metricsTimer = null
+    screen.on('display-metrics-changed', () => {      // a game changed (or restored) the display mode
+      clearTimeout(metricsTimer)
+      metricsTimer = setTimeout(() => { if (win && !win.isDestroyed() && (returning || win.isFocused())) fitShell() }, 350)
+    })
     const cfg = loadCfg()
     if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [], cursorSize: cfg.cursorSize }, onBridge)
   })
