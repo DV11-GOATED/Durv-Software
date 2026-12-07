@@ -256,10 +256,13 @@ function focusWin() {
 function grabFocus() {
   focusWin()
   let n = 0
+  bridge.clickWindow(hwndOf(win))                       // a REAL click (once the helper is up): nothing else makes a freshly started shell take pad input
+  let clicks = 0
   const t = setInterval(() => {
     if (!win || win.isDestroyed() || (win.isFocused() && win.webContents.isFocused()) || ++n > 25) return clearInterval(t)
     focusWin()
     bridge.focus(hwndOf(win))
+    if ((n === 4 || n === 11 || n === 20) && clicks++ < 3) bridge.clickWindow(hwndOf(win))     // still not active: click again
   }, 700)
 }
 
@@ -300,18 +303,25 @@ let topTimer = null, fitTimer = null, lastFit = 0
 // A game that runs at another resolution (720p, say) changes the display mode. When Windows switches back, Electron's fullscreen
 // window can keep the OLD size, and the launcher ends up in one corner of the screen. So: if the window doesn't match the
 // display, re-read the display and re-enter fullscreen. (Tolerance of a few px, and at most once every 700 ms, so it can't loop.)
-const shellFits = () => {
-  if (!win || win.isDestroyed() || !win.isFullScreen()) return false
-  const d = screen.getPrimaryDisplay().bounds, b = win.getBounds()
-  return Math.abs(b.x - d.x) <= 2 && Math.abs(b.y - d.y) <= 2 && Math.abs(b.width - d.width) <= 2 && Math.abs(b.height - d.height) <= 2
+const near = (a, b) => Math.abs(a - b) <= 3
+const fits = (w) => {
+  if (!w || w.isDestroyed() || !w.isFullScreen()) return false
+  const d = screen.getPrimaryDisplay().bounds, b = w.getBounds()
+  return near(b.x, d.x) && near(b.y, d.y) && near(b.width, d.width) && near(b.height, d.height)
 }
-function fitShell() {
-  if (!win || win.isDestroyed() || shellFits() || Date.now() - lastFit < 700) return
-  lastFit = Date.now()
-  if (win.isFullScreen()) win.setFullScreen(false)
-  win.setBounds(screen.getPrimaryDisplay().bounds)
-  win.setFullScreen(true)
+const shellFits = () => fits(win)
+function fitWindow(w, gap, maxFits = 8) {
+  if (!w || w.isDestroyed() || fits(w)) return
+  const now = Date.now()
+  if (now - (w._lastFit || 0) < gap || (w._fitCount || 0) >= maxFits) return
+  w._lastFit = now; w._fitCount = (w._fitCount || 0) + 1
+  const d = screen.getPrimaryDisplay().bounds
+  if (w.isFullScreen()) w.setFullScreen(false)
+  w.setBounds(d); w.setBounds(d)                        // twice: the first move can land on another DPI scale and come out the wrong size
+  w.setFullScreen(true)
+  if (w === returnWin) w.setAlwaysOnTop(true, 'screen-saver')
 }
+function fitShell() { fitWindow(win, 700, 6) }
 
 // Always-on-top for `ms`, re-fitting to the display while it lasts, then back to normal.
 function holdOnTop(ms) {
@@ -322,6 +332,7 @@ function holdOnTop(ms) {
     fitShell()
     if (!win.isFocused()) win.moveTop()
   }, 300)
+  if (win) win._fitCount = 0
   topTimer = setTimeout(() => {
     clearInterval(fitTimer)
     if (!win || win.isDestroyed()) return
@@ -340,6 +351,7 @@ function raiseShell({ fade = true, topMs } = {}) {
   bridge.focus(hwndOf(win))
   if (!win.isFullScreen()) win.setFullScreen(true)
   holdOnTop(topMs ?? (Number(loadCfg().returnTopMs) >= 0 ? Number(loadCfg().returnTopMs) : 3000))
+  setTimeout(() => { if (win && !win.isDestroyed() && !(win.isFocused() && win.webContents.isFocused())) bridge.clickWindow(hwndOf(win)) }, 1200)
   if (!doFade) return
   const t0 = Date.now() + 90                                          // let Windows put the window in front before it appears
   fadeTimer = setInterval(() => {
@@ -409,6 +421,7 @@ function showOverlay(view) {
 function hideOverlay() {
   clearTimeout(overlayTimer)
   if (overlayView === 'hidden') return
+  if (overlayView === 'switcher') { swOpen = false; sw = null }
   overlayView = 'hidden'
   syncMode()
   if (overlayWin && !overlayWin.isDestroyed()) { overlayWin.webContents.send('overlay:show', { view: 'hidden' }); overlayWin.hide() }   // reset the page too, or the next show reveals stale content
@@ -431,6 +444,7 @@ function hud(text) {
 function setMouse(on) {
   mouseOn = !!on
   syncMode()
+  if (mouseOn && win && !win.isDestroyed()) { try { win.webContents.sendInputEvent({ type: 'mouseMove', x: 8, y: 8 }) } catch {} }   // make the page pick up the visible cursor
   toBoth('mouse:state', mouseOn)
   hud(`Controller Mouse: ${mouseOn ? 'On' : 'Off'}`)
   return mouseOn
@@ -443,7 +457,11 @@ function onBridge(line) {
   else if (line === 'MOUSE_TOGGLE') setMouse(!mouseOn)
   else if (line === 'KEYBOARD') { if (overlayView !== 'keyboard') showOverlay('keyboard') }            // X while Controller Mouse is on
   else if (line === 'KEYBOARD_TOGGLE') { if (overlayView === 'keyboard') hideOverlay(); else showOverlay('keyboard') }   // hold L1 + R1 + X
-  else if (line === 'SWITCH_START') hideOverlay()
+  else if (line === 'SWITCH_START') { hideOverlay(); swOpen = true; bridge.windows() }
+  else if (line.startsWith('WINDOWS ')) openSwitcher(line.slice(8))
+  else if (line.startsWith('SWITCH_NAV ')) moveSwitcher(Number(line.slice(11)) || 0)
+  else if (line === 'SWITCH_PICK') pickSwitcher()
+  else if (line === 'SWITCH_CANCEL') closeSwitcher()
   else if (line.startsWith('NAV ')) {
     if (overlayView === 'keyboard' && overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:nav', line.slice(4))
   }
@@ -454,6 +472,67 @@ ipcMain.handle('mouse:get', () => mouseOn)
 ipcMain.handle('mouse:toggle', () => setMouse(!mouseOn))
 ipcMain.handle('kb:type', (_e, text) => { bridge.type(String(text).slice(0, 64)); return true })
 ipcMain.handle('kb:key', (_e, k) => { if (['bksp', 'enter', 'esc', 'tab'].includes(k)) bridge.key(k); return true })
+
+// ---------- window switcher ----------
+// Hold L2+R2+L3+R3: the input bridge reports the pad and THIS shows our own animated switcher (a row of app cards) in the overlay
+// window. Windows itself still does the actual switching: choosing a card just activates that window. (The real Alt+Tab screen is a
+// system window that nothing can be drawn over, so faking Alt+Tab behind ours would show both.)
+let sw = null                          // { items, index } while the switcher is open
+let swOpen = false
+let swGen = 0                          // identifies one opening, so late icon loads can't touch the next one
+const SW_NAMES = { chrome: 'Google Chrome', msedge: 'Microsoft Edge', firefox: 'Firefox', brave: 'Brave', opera: 'Opera', spotify: 'Spotify',
+  explorer: 'File Explorer', code: 'VS Code', windowsterminal: 'Terminal', discord: 'Discord', steam: 'Steam', epicgameslauncher: 'Epic Games', notepad: 'Notepad' }
+function swName(it) {
+  const base = path.basename(it.exe || '', '.exe')
+  if (!base || /^applicationframehost$/i.test(base)) return it.title
+  return SW_NAMES[base.toLowerCase()] || base.charAt(0).toUpperCase() + base.slice(1)
+}
+const swSend = () => { if (overlayWin && !overlayWin.isDestroyed() && sw) overlayWin.webContents.send('overlay:switcher', { items: sw.items, index: sw.index }) }
+
+function openSwitcher(b64) {
+  if (!swOpen) return                                 // already cancelled / picked before the list arrived
+  let list = []
+  try { list = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) } catch {}
+  if (!list.length) return closeSwitcher()
+  const items = list.map((w) => ({ h: w.h, title: w.title, name: w.self ? 'Durv Software' : swName(w), exe: w.exe, self: !!w.self, min: !!w.min, icon: null }))
+  const gen = ++swGen
+  sw = { items, index: items.length > 1 ? 1 : 0, gen }  // like Alt+Tab: start on the NEXT window
+  const o = createOverlay()
+  clearTimeout(overlayTimer)
+  o.setBounds(screen.getPrimaryDisplay().bounds)
+  o.setAlwaysOnTop(true, 'screen-saver')
+  overlayView = 'switcher'
+  syncMode()
+  o.webContents.send('overlay:show', { view: 'switcher', mouse: mouseOn })
+  swSend()
+  o.showInactive()
+  // App icons arrive one by one (the first time each is pulled out of its exe); the cards show a letter until then.
+  const queue = items.filter((it) => it.exe)
+  Promise.all([1, 2, 3].map(async () => {
+    for (let it; (it = queue.shift()); ) {
+      const icon = await iconFor(it.exe).catch(() => null)
+      if (!sw || sw.gen !== gen) return
+      if (icon) { it.icon = icon; swSend() }
+    }
+  }))
+}
+function closeSwitcher() {
+  swOpen = false; sw = null
+  if (overlayView === 'switcher') hideOverlay()
+}
+function moveSwitcher(dir) {
+  if (!sw || !sw.items.length) return
+  const n = sw.items.length
+  sw.index = ((sw.index + dir) % n + n) % n
+  swSend()
+}
+function pickSwitcher() {
+  const it = sw && sw.items[sw.index]
+  closeSwitcher()
+  if (!it) return
+  if (it.self) returnToShell()                        // choosing Durv Software = going home (with the return screen)
+  else bridge.activate(it.h)
+}
 
 // ---------- hold-progress bar ----------
 // While one of the hold combos is being held, the bridge reports how far along it is and this shows a small bar
@@ -507,7 +586,7 @@ function createReturnWin() {
   returnWin = new BrowserWindow({
     x: b.x, y: b.y, width: b.width, height: b.height,
     frame: false, alwaysOnTop: true, skipTaskbar: true, focusable: false, show: false,
-    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false, hasShadow: false,
+    resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: true, hasShadow: false,
     backgroundColor: '#05050b',
     webPreferences: { preload: path.join(__dirname, 'lib', 'return-preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   })
@@ -528,20 +607,25 @@ async function returnToShell() {
   const minMs = Number(cfg.returnMinMs) >= 0 ? Number(cfg.returnMinMs) : 1100
   const outMs = Number(cfg.returnOutMs) >= 0 ? Number(cfg.returnOutMs) : 450
   let lastMetrics = Date.now()
-  const cover = () => {                                // the display mode changed underneath us: keep covering the whole screen
+  let coverTimer = null
+  const cover = () => {                                // the display mode changed underneath us
     lastMetrics = Date.now()
-    if (returnWin && !returnWin.isDestroyed()) returnWin.setBounds(screen.getPrimaryDisplay().bounds)
+    if (returnWin && !returnWin.isDestroyed()) fitWindow(returnWin, 0, 10)
   }
   try {
     const r = createReturnWin()
     hideOverlay()
+    r._fitCount = 0
     r.setBounds(screen.getPrimaryDisplay().bounds)
+    r.setFullScreen(true)                              // real fullscreen (like the shell): covers the whole screen, taskbar included
     r.setAlwaysOnTop(true, 'screen-saver')
     screen.on('display-metrics-changed', cover)
+    coverTimer = setInterval(() => fitWindow(r, 150, 10), 100)     // the display mode changes under us: keep covering all of it
     r.webContents.send('return:start', { outMs })
     r.showInactive()
     // Bring the shell up BEHIND the splash (no fade: the splash is hiding the switch).
     raiseShell({ fade: false })
+    win.webContents.send('return:cover')                // the launcher page hides itself under the splash...
     win.webContents.send('shell:returned')
     sys.status().catch(() => {})
     // Wait until it is genuinely ready: in front, fullscreen, display mode settled, long enough for the intro to play.
@@ -555,6 +639,7 @@ async function returnToShell() {
     // ...and make sure the page has really painted a frame, so the reveal is never a black / stale one.
     try { await Promise.race([win.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))'), sleep(1200)]) } catch {}
     if (r && !r.isDestroyed()) {
+      win.webContents.send('return:reveal', { outMs })  // ...and fades back in while the splash fades out: one smooth crossfade
       r.webContents.send('return:end', { outMs })
       await sleep(outMs)
       r.hide()
@@ -563,7 +648,9 @@ async function returnToShell() {
     console.error('[return]', e)
     if (returnWin && !returnWin.isDestroyed()) returnWin.hide()
   } finally {
+    clearInterval(coverTimer)
     screen.removeListener('display-metrics-changed', cover)
+    if (win && !win.isDestroyed()) win.webContents.send('return:reveal', { outMs: 0 })     // never leave the launcher hidden
     returning = false
     if (win && !win.isDestroyed() && win.getOpacity() < 1) win.setOpacity(1)
   }

@@ -28,7 +28,7 @@ export function useGamepadNav(handlers) {
   useEffect(() => {
     const held = {}
     let raf
-    let selDown = false, selArmed = false, block = false
+    let selDown = false, selArmed = false, block = false, selSince = 0
     const emit = (name) => {
       const h = ref.current
       if (h.paused) return
@@ -61,13 +61,15 @@ export function useGamepadNav(handlers) {
         if (b(9)) down.add('start')
       }
       const acts = [...down].filter((n) => !DIRS.includes(n))
-      const count = acts.length + (sel ? 1 : 0)
+      if (sel) { if (!selDown) { selDown = true; selArmed = true; selSince = now } if (other) selArmed = false }
+      else if (selDown) { selDown = false; if (selArmed) emit('quick') }
+      // Select is a chord prefix (Select+LB). A Select that has been "down" for 1.5 s is a stuck / odd button, not a chord: ignore it
+      // so it can never lock the whole UI (this is what kept the lock screen from reacting).
+      const selChord = sel && now - selSince < 1500
+      const count = acts.length + (selChord ? 1 : 0)
       if (count >= 2) block = true                           // two buttons together = a combo, not two separate actions...
       else if (count === 0) block = false                    // ...until everything has been let go
-      if (sel) { if (!selDown) { selDown = true; selArmed = true } if (other) selArmed = false }
-      else if (selDown) { selDown = false; if (selArmed) emit('quick') }
-      if (sel) down.clear()                                  // nothing else acts while Select is held
-      else if (block) for (const n of acts) down.delete(n)
+      if (selChord || block) for (const n of acts) down.delete(n)     // actions wait; the d-pad / stick still move
       for (const name of [...REPEATING, ...Object.keys(HANDLER)]) {
         let h = held[name]
         if (!down.has(name)) { if (h) delete held[name]; continue }

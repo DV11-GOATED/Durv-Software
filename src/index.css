@@ -6,4 +6,7 @@ html, body, #root { height: 100%; margin: 0; overflow: hidden; cursor: none; use
 body { font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; color: #f1f3ff; letter-spacing: -0.01em; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 body.mouse-on, body.mouse-on * { cursor: default !important; }
+/* Returning from a game: the launcher hides itself under the return screen, then fades back in as that fades out (one crossfade). */
+#root { transition: opacity var(--reveal, .45s) ease, transform calc(var(--reveal, .45s) * 1.4) cubic-bezier(.2, .8, .2, 1); }
+body.returning #root { opacity: 0; transform: scale(1.025); transition: none; }
 body.overlay-page, body.overlay-page #root { background: transparent !important; }

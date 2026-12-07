@@ -5,7 +5,7 @@
 // stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | HOLD <home|switcher|keyboard> <0-100> / HOLD none | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
 // Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+X = on-screen keyboard | Select+LB = mouse.
 // stdin  (commands): MODE idle|mouse|nav | SHELL <hwnd> | FOCUS <hwnd> | SAVEFG | RESTOREFG | TYPE <base64 utf8> |
-//                    KEY bksp|enter|esc|tab | SWITCH | CURSORSIZE <px> | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
+//                    KEY bksp|enter|esc|tab | SWITCH | WINDOWS | ACTIVATE <hwnd> | CLICKWIN <hwnd> | CURSORSIZE <px> | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -57,10 +57,16 @@ public class Core
     long homeSince; bool homeFired;
     long cooldownUntil;
     long kbSince = -1; bool kbFired;       // L1 + R1 + X held: on-screen keyboard on / off
+    // A combo that drops out for less than this (finger jitter, analog trigger noise) counts as still held, so the progress bar
+    // keeps filling instead of flickering. Firing still needs the real buttons down, so letting go never triggers by accident.
+    const long DROP_GRACE = 150;
+    long homeLast = -10000, swLastSeen = -10000, kbLastSeen = -10000;
     bool swallow;
     string progName; int progPct = -1;     // hold-progress bar state (see Progress)
 
-    bool swActive; long swLast;
+    bool swActive; long swLast; bool swNavArmed;
+    readonly bool[] swRepWas = new bool[2];
+    readonly long[] swRepNext = new long[2];
 
     bool leftDown, rightDown;
     double accX, accY, wheelAcc, dpadHold;
@@ -100,22 +106,15 @@ public class Core
     public void Shutdown()
     {
         ReleaseMouse();
-        if (swActive) { s.Key(VK_LMENU, false); swActive = false; }
+        swActive = false;
     }
 
-    void TapKey(int vk) { s.Key(vk, true); s.Key(vk, false); }
-    void Tab(bool back)
-    {
-        if (back) s.Key(VK_LSHIFT, true);
-        TapKey(VK_TAB);
-        if (back) s.Key(VK_LSHIFT, false);
-    }
 
     // Progress for the on-screen hold bar: "HOLD <name> <0-100>" while a combo is being held (only after 120 ms, so a brief
     // accidental press never flashes a bar), and "HOLD none" when it ends. Throttled to a handful of updates per hold.
-    void Progress(string name, long since, long need, long now)
+    void Progress(string name, long since, long need, long lastDown)
     {
-        long el = now - since;
+        long el = lastDown - since;                    // time the buttons were really down (frozen during a dropout)
         if (name != null && el < 120) name = null;
         int pct = name == null ? -1 : (int)Math.Min(100L, el * 100 / need);
         if (name == progName && (name == null || (pct < 100 && Math.Abs(pct - progPct) < 4))) return;
@@ -128,21 +127,27 @@ public class Core
     {
         if (swActive) return;
         ReleaseMouse();
-        swActive = true; swLast = now;
-        s.Key(VK_LMENU, true);               // Alt stays down: that is what keeps the Alt+Tab switcher on screen
-        TapKey(VK_TAB);
-        s.Emit("SWITCH_START");
+        swActive = true; swLast = now; swNavArmed = false;
+        swRepWas[0] = swRepWas[1] = false;
+        s.Emit("SWITCH_START");              // Electron lists the open windows and shows its own switcher; this class just reports the pad
     }
 
-    void EndSwitcher(bool cancel, long now)
+    // pick = true: switch to the chosen window; false: close the switcher and stay where you were
+    void EndSwitcher(bool pick, long now)
     {
         if (!swActive) return;
-        if (cancel) TapKey(VK_ESC);
-        s.Key(VK_LMENU, false);
         swActive = false;
         cooldownUntil = now + 500;
         swallow = true;
-        s.Emit("SWITCH_END");
+        s.Emit(pick ? "SWITCH_PICK" : "SWITCH_CANCEL");
+    }
+
+    // Left / right through the open windows, with key-repeat while held.
+    void SwRep(int i, bool down, int dir, long now)
+    {
+        if (!down) { swRepWas[i] = false; return; }
+        if (!swRepWas[i]) { swRepWas[i] = true; swRepNext[i] = now + 380; s.Emit("SWITCH_NAV " + dir); swLast = now; }
+        else if (now >= swRepNext[i]) { swRepNext[i] = now + 130; s.Emit("SWITCH_NAV " + dir); swLast = now; }
     }
 
     public void Tick(PadState p, long now)
@@ -169,11 +174,13 @@ public class Core
 
         // ---- L1 + R1 + X, held: on-screen keyboard on / off (triggers and sticks must be up, so it never fights the home / switcher combos) ----
         const int KEYBOARD_COMBO = LB | RB | BTN_X;
-        bool kbHeld = (b & KEYBOARD_COMBO) == KEYBOARD_COMBO && !ltOn && !rtOn && (b & (THUMB_L | THUMB_R)) == 0 && !selHeld;
+        bool kbRaw = (b & KEYBOARD_COMBO) == KEYBOARD_COMBO && !ltOn && !rtOn && (b & (THUMB_L | THUMB_R)) == 0 && !selHeld;
+        if (kbRaw) kbLastSeen = now;
+        bool kbHeld = kbRaw || (kbSince >= 0 && now - kbLastSeen < DROP_GRACE);
         if (kbHeld)
         {
             if (kbSince < 0) kbSince = now;
-            if (!kbFired && now - kbSince >= comboHold && !swActive) { kbFired = true; ClearProgress(); s.Emit("KEYBOARD_TOGGLE"); }
+            if (kbRaw && !kbFired && now - kbSince >= comboHold && !swActive) { kbFired = true; ClearProgress(); s.Emit("KEYBOARD_TOGGLE"); }
         }
         else { kbSince = -1; kbFired = false; }
 
@@ -184,21 +191,25 @@ public class Core
         // pressing all six opens neither.
         const int HOME_COMBO = LB | RB | THUMB_L | THUMB_R;
         const int STICKS = THUMB_L | THUMB_R;
-        bool homeHeld = (b & HOME_COMBO) == HOME_COMBO && !ltOn && !rtOn;
+        bool homeRaw = (b & HOME_COMBO) == HOME_COMBO && !ltOn && !rtOn;
+        if (homeRaw) homeLast = now;
+        bool homeHeld = homeRaw || (homeWas && now - homeLast < DROP_GRACE);
 
         // ---- L2 + R2 + L3 + R3 held together: Alt+Tab style switcher ----
-        bool swHeld = ltOn && rtOn && (b & STICKS) == STICKS && (b & (LB | RB)) == 0;
+        bool swRaw = ltOn && rtOn && (b & STICKS) == STICKS && (b & (LB | RB)) == 0;
+        if (swRaw) swLastSeen = now;
+        bool swHeld = swRaw || (swSince >= 0 && now - swLastSeen < DROP_GRACE);
         bool swEdge = false;
         if (swHeld)
         {
             if (swSince < 0) swSince = now;
-            if (!swFired && now - swSince >= switchHold) { swFired = true; swEdge = true; }
+            if (swRaw && !swFired && now - swSince >= switchHold) { swFired = true; swEdge = true; }
         }
         else { swSince = -1; swFired = false; }
 
         // ---- hold L1 + R1 + L3 + R3 together: back to Durv Software ----
         if (homeHeld && !homeWas) { homeSince = now; homeFired = false; }
-        if (homeHeld && !homeFired && !swActive && now - homeSince >= returnHold && now >= cooldownUntil)
+        if (homeRaw && !homeFired && !swActive && now - homeSince >= returnHold && now >= cooldownUntil)
         {
             homeFired = true;
             cooldownUntil = now + 1200;
@@ -209,21 +220,26 @@ public class Core
 
         // ---- progress bar for whichever hold combo is being held ----
         if (swActive) ClearProgress();
-        else if (homeHeld && !homeFired && now >= cooldownUntil) Progress("home", homeSince, returnHold, now);
-        else if (swHeld && !swFired) Progress("switcher", swSince, switchHold, now);
-        else if (kbHeld && !kbFired) Progress("keyboard", kbSince, comboHold, now);
+        else if (homeHeld && !homeFired && now >= cooldownUntil) Progress("home", homeSince, returnHold, homeLast);
+        else if (swHeld && !swFired) Progress("switcher", swSince, switchHold, swLastSeen);
+        else if (kbHeld && !kbFired) Progress("keyboard", kbSince, comboHold, kbLastSeen);
         else ClearProgress();
 
         // ---- switcher is open: it owns the pad ----
         if (swActive)
         {
-            bool did = false;
-            if ((pressed & (RB | DPAD_RIGHT | DPAD_DOWN)) != 0) { Tab(false); did = true; }
-            else if ((pressed & (LB | DPAD_LEFT | DPAD_UP)) != 0) { Tab(true); did = true; }
-            if (did) swLast = now;
-            if ((pressed & BTN_A) != 0) EndSwitcher(false, now);
-            else if ((pressed & BTN_B) != 0) EndSwitcher(true, now);
-            else if (now - swLast > 10000) EndSwitcher(false, now);
+            double sx = Norm(p.LX);
+            // Ignore the stick / d-pad until everything from the opening combo has been let go (L3 and R3 are stick clicks).
+            if (!swNavArmed && Math.Abs(sx) < 0.4 && (b & (DPAD_LEFT | DPAD_RIGHT | LB | RB)) == 0) swNavArmed = true;
+            if (swNavArmed)
+            {
+                SwRep(0, (b & (LB | DPAD_LEFT)) != 0 || sx < -0.6, -1, now);
+                SwRep(1, (b & (RB | DPAD_RIGHT)) != 0 || sx > 0.6, 1, now);
+                if (swEdge) { s.Emit("SWITCH_NAV 1"); swLast = now; }          // L2+R2+L3+R3 again = next window
+            }
+            if ((pressed & BTN_A) != 0) EndSwitcher(true, now);
+            else if ((pressed & BTN_B) != 0) EndSwitcher(false, now);
+            else if (now - swLast > 10000) EndSwitcher(false, now);              // nothing touched for 10 s: close it
             return;
         }
         if (swEdge && now >= cooldownUntil) { StartSwitcher(now); return; }
@@ -318,6 +334,9 @@ public class Core
 [StructLayout(LayoutKind.Sequential)] public struct XGP { public ushort Buttons; public byte LT; public byte RT; public short LX; public short LY; public short RX; public short RY; }
 [StructLayout(LayoutKind.Sequential)] public struct XST { public uint Packet; public XGP Pad; }
 [StructLayout(LayoutKind.Sequential)] public struct PT { public int X; public int Y; }
+[StructLayout(LayoutKind.Sequential)] public struct RC { public int L, T, R, B; }
+[StructLayout(LayoutKind.Sequential)] public struct CURSORINFO { public int cbSize; public int flags; public IntPtr hCursor; public PT pt; }
+public delegate bool EnumProc(IntPtr h, IntPtr l);
 [StructLayout(LayoutKind.Sequential)] public struct KBI { public ushort vk; public ushort scan; public uint flags; public uint time; public IntPtr extra; }
 [StructLayout(LayoutKind.Sequential)] public struct MSI { public int dx; public int dy; public uint data; public uint flags; public uint time; public IntPtr extra; }
 [StructLayout(LayoutKind.Explicit)] public struct INU { [FieldOffset(0)] public MSI mi; [FieldOffset(0)] public KBI ki; }
@@ -336,6 +355,21 @@ public static class Native
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RC r);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(PT p);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO ci);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int n);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
+    [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder sb, ref uint size);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out PT p);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -358,10 +392,122 @@ public class WinSink : ISink
 
     public void Emit(string line) { lock (outLock) { Console.Out.WriteLine(line); Console.Out.Flush(); } }
 
+    // Moves the pointer with a real, injected mouse input event (absolute, across the whole virtual desktop) instead of
+    // SetCursorPos. SetCursorPos produces no input event, which is why a pad-driven cursor could stay dead / invisible until a
+    // physical mouse had been touched. The position is tracked as a float so slow movement doesn't lose sub-pixel steps.
+    double fx, fy; bool fvalid; int lastX, lastY;
     public void MoveBy(int dx, int dy)
     {
         PT p;
-        if (Native.GetCursorPos(out p)) Native.SetCursorPos(p.X + dx, p.Y + dy);
+        if (!Native.GetCursorPos(out p)) return;
+        if (!fvalid || Math.Abs(p.X - lastX) > 2 || Math.Abs(p.Y - lastY) > 2) { fx = p.X; fy = p.Y; fvalid = true; }   // something else moved it: follow
+        int vx = Native.GetSystemMetrics(76), vy = Native.GetSystemMetrics(77), vw = Native.GetSystemMetrics(78), vh = Native.GetSystemMetrics(79);
+        if (vw < 2 || vh < 2) { Native.SetCursorPos(p.X + dx, p.Y + dy); return; }
+        fx = Math.Max(vx, Math.Min(vx + vw - 1, fx + dx));
+        fy = Math.Max(vy, Math.Min(vy + vh - 1, fy + dy));
+        INP[] a = new INP[1];
+        a[0].type = 0;                                                         // INPUT_MOUSE
+        a[0].u.mi.dx = (int)Math.Round((fx - vx) * 65535.0 / (vw - 1));
+        a[0].u.mi.dy = (int)Math.Round((fy - vy) * 65535.0 / (vh - 1));
+        a[0].u.mi.flags = 0x0001 | 0x8000 | 0x4000;                            // MOVE | ABSOLUTE | VIRTUALDESK
+        if (Native.SendInput(1, a, Marshal.SizeOf(typeof(INP))) == 0) Native.SetCursorPos((int)Math.Round(fx), (int)Math.Round(fy));
+        lastX = (int)Math.Round(fx); lastY = (int)Math.Round(fy);
+    }
+
+    // Called when Controller Mouse turns on: a 1 px out-and-back nudge is a genuine mouse event, which makes Windows show the
+    // pointer. Also logs the pointer state (flags: 1 = showing, 2 = suppressed, 0 = hidden) so bridge.log can tell us what happened.
+    public void WakeCursor()
+    {
+        INP[] a = new INP[2];
+        a[0].type = 0; a[0].u.mi.dx = 1; a[0].u.mi.flags = 0x0001;
+        a[1].type = 0; a[1].u.mi.dx = -1; a[1].u.mi.flags = 0x0001;
+        Native.SendInput(2, a, Marshal.SizeOf(typeof(INP)));
+        fvalid = false;
+        CURSORINFO ci = new CURSORINFO();
+        ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+        if (Native.GetCursorInfo(ref ci)) Emit("CURSORINFO flags=" + ci.flags);
+    }
+
+    // A real click in the top-left corner of one of OUR windows, so that window is genuinely activated and its page has focus
+    // (nothing else makes a freshly started shell take controller input before the first click). Only clicks if that window is
+    // really the one under the pointer there, so it can never click into a game or another app.
+    public bool ClickWindow(IntPtr h)
+    {
+        RC r;
+        if (h == IntPtr.Zero || !Native.IsWindow(h) || !Native.GetWindowRect(h, out r)) return false;
+        PT t = new PT(); t.X = r.L + 12; t.Y = r.T + 12;
+        IntPtr under = Native.WindowFromPoint(t);
+        if (under == IntPtr.Zero || Native.GetAncestor(under, 2) != h) return false;     // 2 = GA_ROOT
+        PT old; Native.GetCursorPos(out old);
+        Native.SetCursorPos(t.X, t.Y);
+        Native.mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(30);
+        Native.mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        Native.SetCursorPos(old.X, old.Y);
+        fvalid = false;
+        return true;
+    }
+
+    // ---- the open windows, in Alt+Tab order (front-most first), as JSON ----
+    static string Title(IntPtr h)
+    {
+        int n = Native.GetWindowTextLength(h);
+        if (n <= 0) return "";
+        StringBuilder sb = new StringBuilder(n + 2);
+        Native.GetWindowText(h, sb, sb.Capacity);
+        return sb.ToString();
+    }
+    static string ClassOf(IntPtr h) { StringBuilder sb = new StringBuilder(256); Native.GetClassName(h, sb, 256); return sb.ToString(); }
+    static string ExeOf(uint pid)
+    {
+        IntPtr ph = Native.OpenProcess(0x1000, false, pid);                     // PROCESS_QUERY_LIMITED_INFORMATION
+        if (ph == IntPtr.Zero) return "";
+        try
+        {
+            StringBuilder sb = new StringBuilder(1024); uint sz = 1024;
+            if (Native.QueryFullProcessImageName(ph, 0, sb, ref sz)) return sb.ToString();
+        }
+        finally { Native.CloseHandle(ph); }
+        return "";
+    }
+    static string Json(string s)
+    {
+        StringBuilder sb = new StringBuilder("\"");
+        foreach (char c in s)
+        {
+            if (c == '"') sb.Append("\\\"");
+            else if (c == '\\') sb.Append("\\\\");
+            else if (c < 32) sb.Append(' ');
+            else sb.Append(c);
+        }
+        return sb.Append('"').ToString();
+    }
+    public string ListWindows()
+    {
+        List<string> items = new List<string>();
+        Native.EnumWindows(delegate (IntPtr h, IntPtr l)
+        {
+            if (items.Count >= 40) return false;
+            bool self = Shell != IntPtr.Zero && h == Shell;
+            if (!Native.IsWindowVisible(h)) return true;
+            int ex = Native.GetWindowLong(h, -20);                                // GWL_EXSTYLE
+            bool appwin = (ex & 0x00040000) != 0;                                 // WS_EX_APPWINDOW
+            if ((ex & 0x00000080) != 0 && !appwin) return true;                   // tool windows are not in Alt+Tab
+            if (!self && !appwin && Native.GetWindow(h, 4) != IntPtr.Zero) return true;   // owned windows (dialogs) neither
+            int cloaked = 0;
+            Native.DwmGetWindowAttribute(h, 14, out cloaked, 4);                  // DWMWA_CLOAKED: suspended UWP, other desktops
+            if (cloaked != 0) return true;
+            string title = Title(h);
+            if (title.Length == 0) return true;
+            string cls = ClassOf(h);
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
+            uint pid; Native.GetWindowThreadProcessId(h, out pid);
+            if ((int)pid == appPid && !self) return true;                         // our own overlay / splash windows
+            items.Add("{\"h\":\"" + h.ToInt64() + "\",\"title\":" + Json(title) + ",\"exe\":" + Json(ExeOf(pid)) + ",\"cls\":" + Json(cls)
+                + ",\"min\":" + (Native.IsIconic(h) ? "true" : "false") + ",\"self\":" + (self ? "true" : "false") + "}");
+            return true;
+        }, IntPtr.Zero);
+        return "[" + string.Join(",", items.ToArray()) + "]";
     }
     public void Wheel(int delta) { Native.mouse_event(0x0800, 0, 0, delta, UIntPtr.Zero); }
     public void MouseButton(int which, bool down)
@@ -481,9 +627,12 @@ public static class Bridge
         {
             switch (cmd)
             {
-                case "MODE": core.SetMode(arg.ToLowerInvariant()); break;
+                case "MODE": core.SetMode(arg.ToLowerInvariant()); if (arg.ToLowerInvariant() == "mouse") sink.WakeCursor(); break;
                 case "SHELL": sink.Shell = Hwnd(arg); break;
                 case "FOCUS": sink.Take(Hwnd(arg)); break;
+                case "ACTIVATE": sink.Take(Hwnd(arg)); break;
+                case "CLICKWIN": sink.Emit(sink.ClickWindow(Hwnd(arg)) ? "CLICKED" : "CLICKSKIP"); break;
+                case "WINDOWS": sink.Emit("WINDOWS " + Convert.ToBase64String(Encoding.UTF8.GetBytes(sink.ListWindows()))); break;
                 case "SAVEFG": sink.SaveForeground(); break;
                 case "RESTOREFG": sink.RestoreForeground(); break;
                 case "SWITCH": core.StartSwitcher(Environment.TickCount); break;

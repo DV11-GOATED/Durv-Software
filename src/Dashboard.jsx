@@ -92,6 +92,14 @@ export default function Dashboard() {
     window.shell.mouseGet().then(setMouseOn).catch(() => {})
     window.shell.onMouse(setMouseOn)
     window.shell.onHud((text) => notify(text))
+    window.shell.onReturnCover(() => {                      // the return screen is up: hide under it, then reveal smoothly
+      document.body.classList.add('returning')
+      clearTimeout(window.__retT); window.__retT = setTimeout(() => document.body.classList.remove('returning'), 12000)     // never stay hidden
+    })
+    window.shell.onReturnReveal((d) => {
+      document.documentElement.style.setProperty('--reveal', ((d && d.outMs) || 0) + 'ms')
+      document.body.classList.remove('returning')
+    })
   }, [])   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { document.body.classList.toggle('mouse-on', mouseOn) }, [mouseOn])   // show the real cursor while it is in use
   const flashVol = () => { setVolShow(true); later('vol', () => setVolShow(false), 1500) }
