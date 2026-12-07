@@ -50,6 +50,7 @@ export default function Dashboard() {
   const [modal, setModal] = useState(null)
   const [awake, setAwake] = useState(true)     // button-hint dock visibility
   const [toast, setToast] = useState(null)
+  const [padPaused, setPadPaused] = useState(false)    // the on-screen keyboard / window switcher is up: this page must ignore the pad
   const [mouseOn, setMouseOn] = useState(false)    // Controller Mouse (the cursor is driven by the input bridge in main.js)
   const [volShow, setVolShow] = useState(false)
   const dirty = useRef(false)
@@ -92,6 +93,7 @@ export default function Dashboard() {
     window.shell.mouseGet().then(setMouseOn).catch(() => {})
     window.shell.onMouse(setMouseOn)
     window.shell.onHud((text) => notify(text))
+    window.shell.onInputPause(setPadPaused)
     window.shell.onReturnCover(() => {                      // the return screen is up: hide under it, then reveal smoothly
       document.body.classList.add('returning')
       clearTimeout(window.__retT); window.__retT = setTimeout(() => document.body.classList.remove('returning'), 12000)     // never stay hidden
@@ -413,7 +415,7 @@ export default function Dashboard() {
   const submitKeyboard = () => modal.onSubmit(modal.value)
 
   const { connected } = useGamepadNav({
-    paused: mouseOn,        // Controller Mouse is driving the cursor: don't also navigate the launcher (no double-firing)
+    paused: mouseOn || padPaused,        // Controller Mouse is driving the cursor, or the switcher / keyboard is open: don't also act on the pad
     onMove: (dir) => {
       poke()
       if (splash || modal?.type === 'busy' || launching) return
@@ -584,7 +586,7 @@ export default function Dashboard() {
       <AnimatePresence>{launching && <LoadingScreen key="ld" g={launching.g} ready={launching.ready} wallpaper={profile.wallpaper} />}</AnimatePresence>
       {locked && <LockScreen profile={profile} {...pinProps(lockPin)} />}
       {/* nothing from the library shows before the theme has loaded; the Splash starts as soon as it has */}
-      {!boot && <div className="absolute inset-0 z-[80] bg-charcoal" />}
+      {!boot && <div className="absolute inset-0 z-[80]" style={{ background: window.__bootBg || '#0a0a12' }} />}
       {splash && boot && <Splash theme={boot.theme} sound={boot.config.startupSound !== false} skipToken={skipTok} onDone={() => setSplash(false)} />}
     </div>
     </div>

@@ -2,7 +2,18 @@
 <html>
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="dark" />
     <title>Durv Software</title>
+    <script>
+      // The launcher window is told the startup animation's base colour (?bg=...). Paint it before anything else, so there is never
+      // a white flash. (The overlay window is transparent and is left alone.)
+      (function () {
+        if (location.hash === '#overlay') return
+        var m = /[?&]bg=(%23[0-9a-fA-F]{6})/.exec(location.search)
+        window.__bootBg = m ? decodeURIComponent(m[1]) : '#0a0a12'
+        document.documentElement.style.background = window.__bootBg
+      })()
+    </script>
   </head>
-  <body class="bg-charcoal"><div id="root"></div><script type="module" src="/src/main.jsx"></script></body>
+  <body class="bg-charcoal"><script>if (window.__bootBg) document.body.style.background = window.__bootBg</script><div id="root"></div><script type="module" src="/src/main.jsx"></script></body>
 </html>

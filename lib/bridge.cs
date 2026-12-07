@@ -5,7 +5,7 @@
 // stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | HOLD <home|switcher|keyboard> <0-100> / HOLD none | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
 // Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+X = on-screen keyboard | Select+LB = mouse.
 // stdin  (commands): MODE idle|mouse|nav | SHELL <hwnd> | FOCUS <hwnd> | SAVEFG | RESTOREFG | TYPE <base64 utf8> |
-//                    KEY bksp|enter|esc|tab | SWITCH | WINDOWS | ACTIVATE <hwnd> | CLICKWIN <hwnd> | CURSORSIZE <px> | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
+//                    KEY bksp|enter|esc|tab | SWITCH | WINDOWS | ACTIVATE <hwnd> | FORCE <hwnd> [min] | CLICKWIN <hwnd> | CURSORSIZE <px> | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -64,7 +64,7 @@ public class Core
     bool swallow;
     string progName; int progPct = -1;     // hold-progress bar state (see Progress)
 
-    bool swActive; long swLast; bool swNavArmed;
+    bool swActive; long swLast; bool swNavArmed, swAHeld, swBHeld;
     readonly bool[] swRepWas = new bool[2];
     readonly long[] swRepNext = new long[2];
 
@@ -127,7 +127,7 @@ public class Core
     {
         if (swActive) return;
         ReleaseMouse();
-        swActive = true; swLast = now; swNavArmed = false;
+        swActive = true; swLast = now; swNavArmed = false; swAHeld = swBHeld = false;
         swRepWas[0] = swRepWas[1] = false;
         s.Emit("SWITCH_START");              // Electron lists the open windows and shows its own switcher; this class just reports the pad
     }
@@ -237,8 +237,12 @@ public class Core
                 SwRep(1, (b & (RB | DPAD_RIGHT)) != 0 || sx > 0.6, 1, now);
                 if (swEdge) { s.Emit("SWITCH_NAV 1"); swLast = now; }          // L2+R2+L3+R3 again = next window
             }
-            if ((pressed & BTN_A) != 0) EndSwitcher(true, now);
-            else if ((pressed & BTN_B) != 0) EndSwitcher(false, now);
+            // A / B act on RELEASE, and only if they were pressed while the switcher was open. Otherwise the window you switch TO
+            // (a game library, say) would receive the A that is still held down and launch something.
+            if ((pressed & BTN_A) != 0) swAHeld = true;
+            if ((pressed & BTN_B) != 0) swBHeld = true;
+            if ((released & BTN_A) != 0 && swAHeld) EndSwitcher(true, now);
+            else if ((released & BTN_B) != 0 && swBHeld) EndSwitcher(false, now);
             else if (now - swLast > 10000) EndSwitcher(false, now);              // nothing touched for 10 s: close it
             return;
         }
@@ -355,6 +359,10 @@ public static class Native
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RC r);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(PT p);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
@@ -527,14 +535,44 @@ public class WinSink : ISink
 
     // Windows only lets a process that just produced input steal the foreground, so tap Alt first.
     // Not needed (and skipped) when the window is already in front: that Alt tap would reach the page as a real keydown.
-    public void Take(IntPtr h)
+    public bool Take(IntPtr h)
     {
-        if (h == IntPtr.Zero || !Native.IsWindow(h)) return;
-        if (Native.GetForegroundWindow() == h) return;
+        if (h == IntPtr.Zero || !Native.IsWindow(h)) return false;
+        if (Native.GetForegroundWindow() == h) return true;      // already in front: skip the Alt tap, it would reach the page as a real keydown
         if (Native.IsIconic(h)) Native.ShowWindow(h, 9);
+        // Windows only lets a process steal the foreground under certain conditions, so use every trick together:
+        // an Alt tap (we just produced input), attaching to the current foreground thread's input queue, then asking three ways.
         Native.keybd_event(0x12, 0, 0, UIntPtr.Zero);
         Native.keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        IntPtr fg = Native.GetForegroundWindow();
+        uint fgPid = 0;
+        uint fgTid = fg != IntPtr.Zero ? Native.GetWindowThreadProcessId(fg, out fgPid) : 0;
+        uint me = Native.GetCurrentThreadId();
+        bool attached = fgTid != 0 && fgTid != me && Native.AttachThreadInput(me, fgTid, true);
+        Native.BringWindowToTop(h);
         Native.SetForegroundWindow(h);
+        Native.SwitchToThisWindow(h, true);
+        if (attached) Native.AttachThreadInput(me, fgTid, false);
+        return Native.GetForegroundWindow() == h;
+    }
+
+    // The "go home" version: if the window still isn't in front (a game that fights for the foreground), minimize whatever IS in
+    // front (never closes it) and try again. Reports what happened to bridge.log: "FORCE ok=1 tries=2 was=<exe>".
+    public bool ForceFront(IntPtr h, bool allowMinimize)
+    {
+        IntPtr fg0 = Native.GetForegroundWindow();
+        uint pid0 = 0; Native.GetWindowThreadProcessId(fg0, out pid0);
+        string was = ExeOf(pid0);
+        int tries = 1;
+        bool ok = Take(h);
+        if (!ok) { Thread.Sleep(80); tries++; ok = Take(h); }
+        if (!ok && allowMinimize && fg0 != IntPtr.Zero && fg0 != h && (int)pid0 != appPid)
+        {
+            Native.ShowWindow(fg0, 6);                                            // SW_MINIMIZE: get it out of the way
+            Thread.Sleep(150); tries++; ok = Take(h);
+        }
+        Emit("FORCE ok=" + (ok ? 1 : 0) + " tries=" + tries + " was=" + (was.Length > 0 ? System.IO.Path.GetFileName(was) : "?"));
+        return ok;
     }
 
     // The Windows arrow is swapped for our own while Durv Software runs, and put back afterwards.
@@ -631,6 +669,7 @@ public static class Bridge
                 case "SHELL": sink.Shell = Hwnd(arg); break;
                 case "FOCUS": sink.Take(Hwnd(arg)); break;
                 case "ACTIVATE": sink.Take(Hwnd(arg)); break;
+                case "FORCE": { string[] fp = arg.Split(new char[] { ' ' }, 2); sink.ForceFront(Hwnd(fp[0]), fp.Length > 1 && fp[1].Trim() == "min"); break; }
                 case "CLICKWIN": sink.Emit(sink.ClickWindow(Hwnd(arg)) ? "CLICKED" : "CLICKSKIP"); break;
                 case "WINDOWS": sink.Emit("WINDOWS " + Convert.ToBase64String(Encoding.UTF8.GetBytes(sink.ListWindows()))); break;
                 case "SAVEFG": sink.SaveForeground(); break;
