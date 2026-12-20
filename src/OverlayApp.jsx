@@ -67,16 +67,30 @@ const HOLD_TEXT = {
 }
 function HoldCard({ hold }) {
   const [title, sub] = HOLD_TEXT[hold.name] || ['Keep holding', '']
+  const fill = useRef(null), label = useRef(null)
+  // The bar is NOT driven by the stream of progress messages (those arrive in irregular little steps, which looked like stutter). It runs
+  // its own animation every display frame from the moment the hold started and its total length, so it is as smooth as the screen.
+  useEffect(() => {
+    let raf
+    const tick = () => {
+      const p = Math.max(0, Math.min(1, (Date.now() - hold.anchor) / hold.need))
+      if (fill.current) fill.current.style.transform = `translate3d(${(p - 1) * 100}%, 0, 0)`
+      if (label.current) label.current.textContent = Math.round(p * 100) + '%'
+      raf = requestAnimationFrame(tick)
+    }
+    tick()
+    return () => cancelAnimationFrame(raf)
+  }, [hold.anchor, hold.need])
   return (
     <div className="absolute inset-x-0 bottom-16 z-40 grid place-items-center">
       <div className={`w-[600px] rounded-3xl px-9 py-6 ${glass}`}>
         <div className="flex items-baseline justify-between">
           <div className="text-[26px] font-semibold">{title}</div>
-          <div className="text-xl tabular-nums text-white/60">{Math.min(100, hold.pct)}%</div>
+          <div ref={label} className="text-xl tabular-nums text-white/60">0%</div>
         </div>
         <div className="mt-1 text-lg text-white/55">{sub}</div>
-        <div className="mt-4 h-3.5 overflow-hidden rounded-full bg-white/15">
-          <div className="h-full rounded-full" style={{ width: `${Math.min(100, hold.pct)}%`, background: grad(100), transition: 'width 110ms linear', boxShadow: '0 0 18px rgb(var(--p) / .6)' }} />
+        <div className="mt-4 h-3.5 overflow-hidden rounded-full bg-white/15" style={{ boxShadow: '0 0 22px rgb(var(--p) / .25)' }}>
+          <div ref={fill} className="h-full w-full rounded-full" style={{ background: grad(100), transform: 'translate3d(-100%, 0, 0)', willChange: 'transform' }} />
         </div>
       </div>
     </div>

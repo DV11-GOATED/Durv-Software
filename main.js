@@ -46,6 +46,7 @@ const DEFAULT_CONFIG = {
   setupComplete: false,
   gamesFolders: [],
   scanDepth: 4,
+  launchPriority: ['shortcut', 'exe'],   // how a game folder is started, first one that exists wins: a shortcut (.lnk / .url) in or beside the folder, else the .exe
   showSteam: true,
   importSteam: true,
   sort: 'recent',               // recent | playtime | name
@@ -119,6 +120,81 @@ async function collectExes(dir, depth, cfg, out) {
 }
 const largest = (list) => list.sort((a, b) => b.size - a.size)[0]?.p
 
+// ---------- shortcuts ----------
+// A shortcut already knows how its game must be started (the right exe, arguments, working folder, "run as administrator", or a
+// store link such as steam:// or the Epic launcher). So for a game folder a shortcut is tried FIRST and the plain .exe is the
+// fallback. The order is `launchPriority` in config.json (default ["shortcut", "exe"]; ["exe"] switches shortcuts off).
+const SHORTCUT_RE = /\.(lnk|url)$/i
+const SHORTCUT_JUNK = /(uninstall|readme|manual|web ?site|support|help|changelog|licen[sc]e|eula|survey|feedback)/i
+const normName = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, '')
+const isInside = (child, parent) => normPath(child).startsWith(normPath(parent) + path.sep)
+
+// Read a shortcut and decide whether it is a way to START a game. Returns null for documents, folders, web pages, uninstallers...
+function readShortcut(file, cfg) {
+  const name = path.parse(file).name
+  if (ignored(name, cfg) || SHORTCUT_JUNK.test(name)) return null
+  try {
+    if (/\.lnk$/i.test(file)) {
+      const l = shell.readShortcutLink(file)                      // Windows: { target, args, icon, appUserModelId, ... }
+      const target = l.target || ''
+      if (/\.(exe|bat|cmd|com)$/i.test(target)) { if (ignored(path.basename(target), cfg)) return null }
+      else if (!(l.appUserModelId && !target)) return null        // not a program (a folder, a document...), and not a Store app
+      return { file, kind: 'lnk', target, icon: l.icon || '' }
+    }
+    const txt = fs.readFileSync(file, 'utf8')
+    const url = ((/^URL=(.+)$/im.exec(txt) || [])[1] || '').trim()
+    if (!url || /^https?:/i.test(url)) return null                // a web page is not a game (steam://, com.epicgames.launcher:// are)
+    return { file, kind: 'url', target: '', url, icon: ((/^IconFile=(.+)$/im.exec(txt) || [])[1] || '').trim() }
+  } catch { return null }
+}
+
+async function collectShortcuts(dir, depth, cfg, out, level = 0) {
+  let ents
+  try { ents = await fsp.readdir(dir, { withFileTypes: true }) } catch { return }
+  for (const e of ents) {
+    const p = path.join(dir, e.name)
+    if (e.isDirectory()) {
+      if (depth > 0 && !e.name.startsWith('.') && !e.name.startsWith('$')) await collectShortcuts(p, depth - 1, cfg, out, level + 1)
+    } else if (SHORTCUT_RE.test(e.name)) {
+      const sc = readShortcut(p, cfg)
+      if (sc) out.push({ ...sc, level })
+    }
+  }
+}
+
+// Several shortcuts in one folder: the one named like the game wins, then the closest to the top, then one with a real exe.
+function pickShortcut(list, gameName) {
+  const key = normName(gameName)
+  const score = (sc) => {
+    const n = normName(path.parse(sc.file).name)
+    let v = -sc.level * 10
+    if (n === key) v += 100
+    else if (n && key && (n.includes(key) || key.includes(n))) v += 60
+    if (sc.target && fs.existsSync(sc.target)) v += 5
+    return v
+  }
+  return [...list].sort((a, b) => score(b) - score(a))[0] || null
+}
+
+// Which way does this game start? The first kind in the priority list that exists for it.
+function launchKind(cfg, has) {
+  const order = (Array.isArray(cfg.launchPriority) ? cfg.launchPriority : []).filter((k) => k === 'shortcut' || k === 'exe')
+  for (const k of order.length ? order : ['shortcut', 'exe']) if (has[k]) return k
+  return has.shortcut ? 'shortcut' : 'exe'
+}
+
+// Attach a shortcut to a game if the priority says it should be used. `over`: a shortcut the user placed next to the game folder
+// beats one found inside it.
+function applyShortcut(g, sc, cfg, over = false) {
+  if (!sc || (g.shortcut && !over)) return
+  const hasExe = g.type === 'epic' || /\.exe$/i.test(g.target || '')
+  if (launchKind(cfg, { shortcut: true, exe: hasExe }) !== 'shortcut') return
+  g.shortcut = sc.file
+  g.shortcutKind = sc.kind
+  if (!g.target && /\.exe$/i.test(sc.target || '')) g.target = sc.target                  // lets us track the process and read its icon
+  if (!/\.exe$/i.test(g.target || '') && !g.iconTarget) g.iconTarget = (sc.icon || '').replace(/,\s*-?\d+$/, '') || (sc.kind === 'lnk' ? sc.file : '')
+}
+
 // Epic Games Launcher records every install here; Epic games must be launched through it.
 function epicInstalls() {
   const dir = path.join(process.env.ProgramData || 'C:\\ProgramData', 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests')
@@ -134,23 +210,41 @@ async function scan(cfg) {
   for (const root of cfg.gamesFolders) {
     let ents
     try { ents = await fsp.readdir(root, { withFileTypes: true }) } catch { continue }
+    const loose = []
     for (const e of ents) {
       const p = path.join(root, e.name)
       if (e.isDirectory()) {
-        const out = []
+        const out = [], shorts = []
         await collectExes(p, cfg.scanDepth, cfg, out)
+        await collectShortcuts(p, cfg.scanDepth, cfg, shorts)
         const epic = epics.find((x) => normPath(x.InstallLocation) === normPath(p))
-        if (!out.length && !epic) continue
+        if (!out.length && !epic && !shorts.length) continue                 // (a folder holding only a shortcut is still a game)
         const g = { id: hid(p), name: e.name.replace(/_+/g, ' '), type: 'exe', folder: p, target: largest(out) || (epic?.LaunchExecutable ? path.join(epic.InstallLocation, epic.LaunchExecutable) : '') }
         if (epic) {
           g.type = 'epic'
           g.name = epic.DisplayName || g.name
           g.launch = `com.epicgames.launcher://apps/${epic.CatalogNamespace}%3A${epic.CatalogItemId}%3A${epic.AppName}?action=launch&silent=true`
         }
+        applyShortcut(g, pickShortcut(shorts, g.name), cfg)
         found.push(g)
       } else if (/\.exe$/i.test(e.name) && !ignored(e.name, cfg)) {
         found.push({ id: hid(p), name: path.parse(e.name).name, type: 'exe', target: p })
+      } else if (SHORTCUT_RE.test(e.name)) {
+        const sc = readShortcut(p, cfg)
+        if (sc) loose.push(sc)
       }
+    }
+    // Shortcuts lying directly in the games folder: one that points INTO a game's folder is that game's shortcut (and beats one found
+    // inside it); any other is a game of its own (replacing a loose .exe of the same program).
+    for (const sc of loose) {
+      const home = sc.target ? found.find((x) => x.folder && isInside(sc.target, x.folder)) : null
+      if (home) { applyShortcut(home, sc, cfg, true); continue }
+      const dup = sc.target ? found.findIndex((x) => !x.folder && x.target && normPath(x.target) === normPath(sc.target)) : -1
+      if (dup >= 0) found.splice(dup, 1)
+      const g = { id: hid(sc.file), name: path.parse(sc.file).name, type: 'exe', target: /\.exe$/i.test(sc.target || '') ? sc.target : '' }
+      applyShortcut(g, sc, cfg)
+      if (!g.shortcut) g.shortcut = sc.file, g.shortcutKind = sc.kind                    // a standalone shortcut has nothing else to start
+      found.push(g)
     }
   }
   scanned = found
@@ -228,6 +322,7 @@ async function buildLibrary() {
       ...g,
       name: o.name || g.name,
       target: o.target || g.target,
+      shortcut: o.target ? undefined : g.shortcut,                // a target the user set by hand beats an automatically found shortcut
       processName: o.processName || g.processName,
       tile: artUrl(o.tile),
       wallpaper: artUrl(o.wallpaper),
@@ -240,7 +335,7 @@ async function buildLibrary() {
   const cmp = sorter(cfg.sort)
   out.sort((a, b) => (a.id === 'steam' ? 0 : 1) - (b.id === 'steam' ? 0 : 1) || Number(b.fav) - Number(a.fav) || cmp(a, b))
 
-  const queue = out.filter((g) => !g.tile && /\.exe$/i.test(g.iconTarget || g.target || ''))
+  const queue = out.filter((g) => !g.tile && /\.(exe|lnk|ico)$/i.test(g.iconTarget || g.target || ''))
   await Promise.all([1, 2, 3].map(async () => { for (let g; (g = queue.shift()); ) g.icon = await iconFor(g.iconTarget || g.target) }))
   library = out
   return out
@@ -482,7 +577,7 @@ function setMouse(on) {
 function onBridge(line) {
   if (line === 'BRIDGE_FAILED') hud('Controller shortcuts unavailable. See bridge.log in the config folder.')
   else if (line === 'RETURN') { clearHold(true); returnToShell() }
-  else if (line.startsWith('HOLD ')) { const [, name, pct] = line.split(' '); if (name === 'none') clearHold(); else showHold(name, Number(pct) || 0) }
+  else if (line.startsWith('HOLD ')) { const [, name, pct, need] = line.split(' '); if (name === 'none') clearHold(); else showHold(name, Number(pct) || 0, Number(need) || 0) }
   else if (line === 'MOUSE_TOGGLE') setMouse(!mouseOn)
   else if (line === 'KEYBOARD') { if (overlayView !== 'keyboard') showOverlay('keyboard') }            // X while Controller Mouse is on
   else if (line === 'KEYBOARD_TOGGLE') { if (overlayView === 'keyboard') hideOverlay(); else showOverlay('keyboard') }   // hold L1 + R1 + X
@@ -573,7 +668,8 @@ function pickSwitcher() {
 // While one of the hold combos is being held, the bridge reports how far along it is and this shows a small bar
 // ("Return to Durv Software?" filling up) in the overlay window. Click-through, never takes focus.
 let holdHideTimer = null
-function showHold(name, pct) {
+let holdAnim = null                        // { name, need, anchor }: what the on-screen bar is currently animating
+function showHold(name, pct, need) {
   clearTimeout(holdHideTimer)                       // still holding: cancel any pending hide, so the bar never blinks
   const o = createOverlay()
   if (overlayView === 'hidden' || overlayView === 'hud') {
@@ -585,10 +681,19 @@ function showHold(name, pct) {
     o.webContents.send('overlay:show', { view: 'hold', mouse: mouseOn })
     o.showInactive()
   }
-  o.webContents.send('overlay:hold', { name, pct })
+  // The bar animates itself (requestAnimationFrame) from a start time ("anchor") and the total length, so it is smooth no matter how
+  // irregularly these messages arrive. Send it only when a hold starts, or when our clock and the bridge's disagree noticeably.
+  need = need > 0 ? need : 700
+  const now = Date.now()
+  const mine = holdAnim && holdAnim.name === name && holdAnim.need === need ? ((now - holdAnim.anchor) / need) * 100 : null
+  if (mine === null || Math.abs(mine - pct) > 14) {
+    holdAnim = { name, need, anchor: now - (pct / 100) * need }
+    o.webContents.send('overlay:hold', holdAnim)
+  }
 }
 function clearHold(now = false) {
   clearTimeout(holdHideTimer)
+  holdAnim = null
   const done = () => {
     if (overlayWin && !overlayWin.isDestroyed()) overlayWin.webContents.send('overlay:hold', null)
     if (overlayView === 'hold') hideOverlay()
@@ -763,7 +868,7 @@ const sendGame = (state) => { if (win && !win.isDestroyed()) win.webContents.sen
 // Resolves to 'ready' | 'timeout' | 'cancelled'. Never throws.
 async function waitForGame(g, proc, token, isRunning) {
   const t0 = Date.now()
-  const limit = g.type === 'steam' || g.type === 'epic' ? 120000 : 60000
+  const limit = g.type === 'steam' || g.type === 'epic' || g.shortcutKind === 'url' ? 120000 : 60000      // store links can take a while
   const needsRunning = g.type === 'steam' && g.appid          // Steam pops its own windows first: wait until the game itself is up
   let fgHits = 0, helperErrors = 0
   while (!token.cancelled && Date.now() - t0 < limit) {
@@ -1024,7 +1129,8 @@ ipcMain.handle('app:launch', async (_e, id) => {
   const g = library.find((a) => a.id === id)
   if (!g) return { ok: false, error: 'Unknown app' }
   const isExe = /\.exe$/i.test(g.target || '')
-  if (g.type === 'exe' && isExe && !fs.existsSync(g.target)) return { ok: false, error: `Not found: ${path.basename(g.target)}. Was it moved or uninstalled?` }
+  const viaShortcut = !!g.shortcut && fs.existsSync(g.shortcut)      // the shortcut is the preferred way to start it (see launchPriority)
+  if (g.type === 'exe' && isExe && !viaShortcut && !fs.existsSync(g.target)) return { ok: false, error: `Not found: ${path.basename(g.target)}. Was it moved or uninstalled?` }
 
   const proc = g.processName || (isExe ? path.basename(g.target) : null)
   const spawnExe = () => {
@@ -1034,7 +1140,17 @@ ipcMain.handle('app:launch', async (_e, id) => {
   }
   let isRunning = proc ? () => procRunning(proc) : null
 
-  if (g.type === 'steam') {
+  if (viaShortcut) {
+    // Run the shortcut exactly as Windows would (its arguments, working folder, run-as-admin, store link...).
+    const err = await shell.openPath(g.shortcut)
+    if (err && /\.url$/i.test(g.shortcut)) {
+      const url = ((/^URL=(.+)$/im.exec(fs.readFileSync(g.shortcut, 'utf8')) || [])[1] || '').trim()
+      if (url) shell.openExternal(url); else return { ok: false, error: `Couldn't open the shortcut: ${err}` }
+    } else if (err) {
+      if (isExe && fs.existsSync(g.target)) spawnExe()                // the shortcut is broken: fall back to the exe
+      else return { ok: false, error: `Couldn't open the shortcut: ${err}` }
+    }
+  } else if (g.type === 'steam') {
     shell.openExternal(g.target)
     if (g.appid) isRunning = () => steamRunning(g.appid)
   } else if (g.type === 'url') shell.openExternal(g.target)
