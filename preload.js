@@ -32,6 +32,9 @@ contextBridge.exposeInMainWorld('shell', {
   onHold: (cb) => ipcRenderer.on('overlay:hold', (_e, h) => cb(h)),
   onSwitcher: (cb) => ipcRenderer.on('overlay:switcher', (_e, s) => cb(s)),
   onInputPause: (cb) => ipcRenderer.on('input:pause', (_e, p) => cb(!!p)),
+  setOption: call('cfg:set'), resetConfig: call('cfg:reset'), exportDiag: call('diag:export'), exitToWindows: call('app:exitToWindows'),
+  ready: () => ipcRenderer.send('shell:ready'),                            // the page loaded fine: counts as a good start (see recovery in main.js)
+  helperPad: call('pad:helper'), onHelperPad: (cb) => ipcRenderer.on('pad:helper', (_e, p) => cb(p)),
   onReturnCover: (cb) => ipcRenderer.on('return:cover', () => cb()),
   onReturnReveal: (cb) => ipcRenderer.on('return:reveal', (_e, d) => cb(d)),
 })

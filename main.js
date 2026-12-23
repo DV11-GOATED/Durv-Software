@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, shell, protocol, net, nativeImage, screen } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, protocol, net, nativeImage, screen, globalShortcut } = require('electron')
+const os = require('os')
 const { exec, execFile, spawn } = require('child_process')
 const path = require('path')
 const fs = require('fs')
@@ -46,6 +47,8 @@ const DEFAULT_CONFIG = {
   setupComplete: false,
   gamesFolders: [],
   scanDepth: 4,
+  padFallback: true,              // also read PlayStation / other HID controllers for the global shortcuts (Xbox-style pads are always read)
+  controlsSeen: false,            // the Controls screen has been shown once (first run)
   launchPriority: ['shortcut', 'exe'],   // how a game folder is started, first one that exists wins: a shortcut (.lnk / .url) in or beside the folder, else the .exe
   showSteam: true,
   importSteam: true,
@@ -73,6 +76,10 @@ const DEFAULT_THEME = { preset: 'nebula', primary: '#8b5cff', secondary: '#ff4fb
 const DEFAULT_PROFILE = { name: 'Player 1', avatar: null, wallpaper: null }
 const loadProfile = () => ({ ...DEFAULT_PROFILE, ...J.read(P.profile(), {}) })
 const loadCfg = () => ({ ...DEFAULT_CONFIG, ...J.read(P.cfg(), {}) })
+// Safe mode (see "recovery" below) switches the risky extras off for that run WITHOUT touching what is saved on disk: effCfg() is
+// what the features read, loadCfg() is what gets written back.
+let safeMode = false
+const effCfg = () => { const c = loadCfg(); return safeMode ? { ...c, inputBridge: false, customCursor: false, returnSplash: false } : c }
 const loadTheme = () => ({ ...DEFAULT_THEME, ...J.read(P.theme(), {}) })
 // The startup animation's base colour (splashPalette().DEEP_HEX in src/theme.js): the window and the page are painted with it
 // BEFORE the animation starts, so there is no white (or differently coloured) flash first.
@@ -574,8 +581,16 @@ function setMouse(on) {
   return mouseOn
 }
 
+// What the background helper sees (Xbox-style via XInput, or PlayStation / other HID pads): the launcher shows a hint if the controller
+// it is using isn't one of those.
+const helperPad = { connected: false, reported: false, kind: '' }
+const sendHelperPad = () => { if (win && !win.isDestroyed()) win.webContents.send('pad:helper', helperPad) }
+ipcMain.handle('pad:helper', () => helperPad)
+
 function onBridge(line) {
-  if (line === 'BRIDGE_FAILED') hud('Controller shortcuts unavailable. See bridge.log in the config folder.')
+  if (line === 'PAD 1' || line === 'PAD 0') { helperPad.reported = true; helperPad.connected = line === 'PAD 1'; if (!helperPad.connected) helperPad.kind = ''; sendHelperPad() }
+  else if (line.startsWith('PADKIND ')) { helperPad.kind = line.slice(8); sendHelperPad() }
+  else if (line === 'BRIDGE_FAILED') hud('Controller shortcuts unavailable. See bridge.log in the config folder.')
   else if (line === 'RETURN') { clearHold(true); returnToShell() }
   else if (line.startsWith('HOLD ')) { const [, name, pct, need] = line.split(' '); if (name === 'none') clearHold(); else showHold(name, Number(pct) || 0, Number(need) || 0) }
   else if (line === 'MOUSE_TOGGLE') setMouse(!mouseOn)
@@ -739,7 +754,7 @@ function createReturnWin() {
 
 async function returnToShell() {
   if (!win || win.isDestroyed()) return
-  const cfg = loadCfg()
+  const cfg = effCfg()
   const minimize = cfg.returnMinimizesGame !== false
   if (returning) {                                     // pressed again while it is still working: push harder instead of ignoring it
     if (!win.isFocused()) bridge.force(hwndOf(win), minimize)
@@ -993,6 +1008,8 @@ ipcMain.handle('boot:get', () => {
   return {
     theme: loadTheme(),
     config: { startupAnimation: cfg.startupAnimation, startupSound: cfg.startupSound, setupComplete: cfg.setupComplete },
+    safeMode,
+    version: app.getVersion(),
     security: security.status(),
     profile: profileOut(),
   }
@@ -1184,12 +1201,92 @@ ipcMain.handle('system:power', (_e, action) => {
   return { ok: true }
 })
 
+// ---------- recovery: never get locked out ----------
+// If Durv Software is your Windows shell and it keeps failing at startup, you would be left with a blank screen. So: every start is
+// counted, and a start only counts as "good" once the launcher has been up for a few seconds (or you quit it normally). After three
+// bad starts in a row, the next start is SAFE MODE: the Windows desktop is started alongside, and the risky extras (controller
+// helper, custom cursors, return screen) stay off for that run. A global shortcut, Ctrl+Alt+Shift+E, always exits to Windows.
+const BOOT_FILE = () => path.join(dataDir(), 'boot-state.json')
+function bootGuard() {
+  const st = J.read(BOOT_FILE(), { unhealthy: 0 })
+  safeMode = (st.unhealthy || 0) >= 3
+  J.write(BOOT_FILE(), { ...st, unhealthy: (st.unhealthy || 0) + 1, lastStart: new Date().toISOString() })
+}
+const markHealthy = () => { try { J.write(BOOT_FILE(), { unhealthy: 0, lastHealthy: new Date().toISOString() }) } catch {} }
+async function startWindowsDesktop() {
+  if (process.platform !== 'win32') return
+  if (!(await procRunning('explorer.exe'))) spawn('explorer.exe', [], { detached: true, stdio: 'ignore' }).unref()
+}
+async function exitToWindows() { await startWindowsDesktop(); app.quit() }
+ipcMain.on('shell:ready', () => { setTimeout(markHealthy, 8000) })        // the launcher page loaded and has been up for 8 s: that was a good start
+ipcMain.handle('app:exitToWindows', () => { exitToWindows(); return true })
+
+// ---------- diagnostics: one file you can attach to a bug report ----------
+async function exportDiagnostics() {
+  const lines = []
+  const add = (k, v) => lines.push(`${k}: ${v}`)
+  const tail = (f, n) => { try { return fs.readFileSync(f, 'utf8').split(/\r?\n/).slice(-n).join('\n') } catch { return '(none)' } }
+  add('Durv Software', app.getVersion())
+  add('Electron / Chromium / Node', `${process.versions.electron} / ${process.versions.chrome} / ${process.versions.node}`)
+  add('Windows', `${os.type()} ${os.release()} ${os.arch()}`)
+  add('Mode', `${isDev ? 'development' : 'installed'}${safeMode ? ', SAFE MODE' : ''}`)
+  add('Controller helper', `${bridge.mode()} (ready: ${bridge.isReady()})`)
+  add('Displays', screen.getAllDisplays().map((d) => `${d.size.width}x${d.size.height} @${d.scaleFactor}x${d.id === screen.getPrimaryDisplay().id ? ' (primary)' : ''}`).join(', '))
+  add('Explorer running', await procRunning('explorer.exe'))
+  const cfg = loadCfg()
+  add('Library', `${(await pack()).games?.length ?? '?'} entries`)
+  lines.push('', '--- config.json ---', JSON.stringify(cfg, null, 2))
+  lines.push('', '--- boot-state.json ---', JSON.stringify(J.read(BOOT_FILE(), {}), null, 2))
+  lines.push('', '--- bridge.log (last 200 lines) ---', tail(path.join(dataDir(), 'bridge.log'), 200))
+  const text = lines.join('\n').replace(/([A-Za-z]:[\\/]Users[\\/])[^\\/\r\n"]+/g, '$1<user>')     // keep the user name out of the file
+  const file = path.join(dataDir(), `diagnostics-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.txt`)
+  fs.writeFileSync(file, text)
+  shell.showItemInFolder(file)
+  return { ok: true, file }
+}
+ipcMain.handle('diag:export', () => exportDiagnostics().catch((e) => ({ ok: false, error: String(e && e.message || e) })))
+
+// ---------- settings: only these keys, only these values ----------
+const OPTION_RULES = {
+  launchPriority: (v) => (Array.isArray(v) && v.length && v.length <= 2 && v.every((k) => k === 'shortcut' || k === 'exe') ? v : undefined),
+  cursorSize: (v) => ([32, 48, 64, 96, 128, 256].includes(Number(v)) ? Number(v) : undefined),
+  customCursor: (v) => (typeof v === 'boolean' ? v : undefined),
+  returnSplash: (v) => (typeof v === 'boolean' ? v : undefined),
+  switcherTakesFocus: (v) => (typeof v === 'boolean' ? v : undefined),
+  returnMinimizesGame: (v) => (typeof v === 'boolean' ? v : undefined),
+  inputBridge: (v) => (typeof v === 'boolean' ? v : undefined),
+  padFallback: (v) => (typeof v === 'boolean' ? v : undefined),
+  controlsSeen: (v) => (typeof v === 'boolean' ? v : undefined),
+}
+ipcMain.handle('cfg:set', async (_e, key, value) => {
+  const rule = OPTION_RULES[key]
+  const v = rule ? rule(value) : undefined
+  if (v === undefined) return pack()
+  const cfg = loadCfg()
+  cfg[key] = v
+  J.write(P.cfg(), cfg)
+  if (key === 'launchPriority') await scan(cfg)           // a different shortcut / exe choice for every game
+  return pack()
+})
+// A bad setting must never be a dead end: back the file up and start from the defaults.
+ipcMain.handle('cfg:reset', async () => {
+  try { if (fs.existsSync(P.cfg())) fs.copyFileSync(P.cfg(), path.join(dataDir(), `config.backup-${Date.now()}.json`)) } catch {}
+  const keep = (({ gamesFolders, setupComplete }) => ({ gamesFolders, setupComplete }))(loadCfg())     // your games folder stays
+  J.write(P.cfg(), { ...DEFAULT_CONFIG, ...keep })
+  await scan(loadCfg())
+  return pack()
+})
+
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
   app.on('second-instance', reclaim)
-  app.on('before-quit', () => { bridge.stop(); sys.stop() })
+  app.on('before-quit', () => { markHealthy(); globalShortcut.unregisterAll(); bridge.stop(); sys.stop() })
+  app.on('session-end', markHealthy)                // Windows shutting down: that is a clean exit too
   app.whenReady().then(() => {
     ensureFiles()
+    if (!isDev) bootGuard()                          // counts this start; safeMode after three bad ones in a row
+    if (safeMode) startWindowsDesktop()               // make sure there is a desktop to fall back to
+    globalShortcut.register('CommandOrControl+Alt+Shift+E', exitToWindows)       // the emergency exit: always works, even if the UI is stuck
     sys.init(dataDir())
     security.init(dataDir())
     sys.status().catch(() => {})     // warm up the helper so the first menu open is instant
@@ -1206,8 +1303,8 @@ else {
       clearTimeout(metricsTimer)
       metricsTimer = setTimeout(() => { if (win && !win.isDestroyed() && (returning || win.isFocused())) fitShell() }, 350)
     })
-    const cfg = loadCfg()
-    if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [], cursorSize: cfg.cursorSize }, onBridge)
+    const cfg = effCfg()
+    if (cfg.inputBridge !== false) bridge.start(dataDir(), { pid: process.pid, padFallback: cfg.padFallback, returnHoldMs: cfg.returnHoldMs, comboHoldMs: cfg.overlayHoldMs, switcherHoldMs: cfg.switcherHoldMs, debug: cfg.bridgeDebug, cursors: cfg.customCursor !== false ? cursorFiles() : [], cursorSize: cfg.cursorSize }, onBridge)
   })
   app.on('window-all-closed', () => app.quit())
 }

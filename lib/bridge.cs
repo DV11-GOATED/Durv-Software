@@ -2,7 +2,7 @@
 // ONE long-running process reads XInput for every pad, runs the global combos, drives the virtual mouse, and talks to
 // the Electron main process over stdin / stdout (one line per message). Nothing is spawned per poll.
 //
-// stdout (events):   READY | PAD 0/1 | DBG ... (only with CS_DEBUG=1) | HOLD <home|switcher|keyboard> <0-100> <total ms> / HOLD none | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
+// stdout (events):   READY | PAD 0/1 | PADKIND xinput|hid | DBG ... (only with CS_DEBUG=1) | HOLD <home|switcher|keyboard> <0-100> <total ms> / HOLD none | RETURN | KEYBOARD_TOGGLE | MOUSE_TOGGLE | KEYBOARD | SWITCH_START | SWITCH_END | NAV <name>
 // Combos: hold L2+R2+L3+R3 = task switcher | hold L1+R1+L3+R3 = back to Durv Software | hold L1+R1+X = on-screen keyboard | Select+LB = mouse.
 // stdin  (commands): MODE idle|mouse|nav | SHELL <hwnd> | FOCUS <hwnd> | SAVEFG | RESTOREFG | TYPE <base64 utf8> |
 //                    KEY bksp|enter|esc|tab | SWITCH | WINDOWS | ACTIVATE <hwnd> | FORCE <hwnd> [min] | CLICKWIN <hwnd> | CURSORSIZE <px> | CURSOR <arrow|hand|ibeam|wait|working> <file[|file]> (empty = restore all) | QUIT
@@ -340,6 +340,7 @@ public class Core
 [StructLayout(LayoutKind.Sequential)] public struct XGP { public ushort Buttons; public byte LT; public byte RT; public short LX; public short LY; public short RX; public short RY; }
 [StructLayout(LayoutKind.Sequential)] public struct XST { public uint Packet; public XGP Pad; }
 [StructLayout(LayoutKind.Sequential)] public struct PT { public int X; public int Y; }
+[StructLayout(LayoutKind.Sequential)] public struct JOYINFOEX { public uint dwSize, dwFlags, dwXpos, dwYpos, dwZpos, dwRpos, dwUpos, dwVpos, dwButtons, dwButtonNumber, dwPOV, dwReserved1, dwReserved2; }
 [StructLayout(LayoutKind.Sequential)] public struct RC { public int L, T, R, B; }
 [StructLayout(LayoutKind.Sequential)] public struct CURSORINFO { public int cbSize; public int flags; public IntPtr hCursor; public PT pt; }
 public delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -388,6 +389,7 @@ public static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadImage(IntPtr hinst, string name, uint type, int cx, int cy, uint load);
     [DllImport("user32.dll")] public static extern bool SetSystemCursor(IntPtr h, uint id);
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint param, IntPtr pv, uint winIni);
+    [DllImport("winmm.dll")] public static extern uint joyGetPosEx(uint id, ref JOYINFOEX info);
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
     [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint ms);
 }
@@ -645,6 +647,58 @@ public class WinSink : ISink
     }
 }
 
+// PlayStation pads (DualShock 4 / DualSense) are not XInput devices, so XInput never sees them. Windows' older joystick API does
+// (it keeps reporting while another app is in front). This turns one of its readings into the same PadState the rest of the code uses:
+// buttons 0..13 = square, cross, circle, triangle, L1, R1, L2, R2, share, options, L3, R3, PS, touchpad; X/Y = left stick,
+// Z/R = right stick, the hat = d-pad. (Pure function, so it is unit-tested.)
+public static class PadMap
+{
+    static int Axis(uint v) { int a = (int)v - 32768; return a > 32767 ? 32767 : a < -32768 ? -32768 : a; }
+    static int Up(int a) { a = -a; return a > 32767 ? 32767 : a; }                     // joystick Y grows downward, XInput's grows upward
+    public static PadState FromJoy(JOYINFOEX j)
+    {
+        PadState p = new PadState(); p.Connected = true;
+        uint bt = j.dwButtons; int b = 0;
+        if ((bt & (1u << 1)) != 0) b |= 0x1000;      // cross    -> A
+        if ((bt & (1u << 2)) != 0) b |= 0x2000;      // circle   -> B
+        if ((bt & (1u << 0)) != 0) b |= 0x4000;      // square   -> X
+        if ((bt & (1u << 3)) != 0) b |= 0x8000;      // triangle -> Y
+        if ((bt & (1u << 4)) != 0) b |= 0x0100;      // L1 -> LB
+        if ((bt & (1u << 5)) != 0) b |= 0x0200;      // R1 -> RB
+        if ((bt & (1u << 8)) != 0) b |= 0x0020;      // share / create -> Back
+        if ((bt & (1u << 9)) != 0) b |= 0x0010;      // options -> Start
+        if ((bt & (1u << 10)) != 0) b |= 0x0040;     // L3
+        if ((bt & (1u << 11)) != 0) b |= 0x0080;     // R3
+        p.LT = (bt & (1u << 6)) != 0 ? 255 : 0;      // L2 / R2 as plain buttons: the combos only need "pressed"
+        p.RT = (bt & (1u << 7)) != 0 ? 255 : 0;
+        uint pov = j.dwPOV;                           // hundredths of a degree, 65535 = centred
+        if (pov <= 35999)
+        {
+            if (pov >= 31500 || pov <= 4500) b |= 0x0001;      // up
+            if (pov >= 4500 && pov <= 13500) b |= 0x0008;      // right
+            if (pov >= 13500 && pov <= 22500) b |= 0x0002;     // down
+            if (pov >= 22500 && pov <= 31500) b |= 0x0004;     // left
+        }
+        p.Buttons = b;
+        p.LX = Axis(j.dwXpos); p.LY = Up(Axis(j.dwYpos));
+        p.RX = Axis(j.dwZpos); p.RY = Up(Axis(j.dwRpos));
+        return p;
+    }
+}
+
+// Entry point when the helper is built as a stand-alone program (lib/bridge.exe, see scripts/build-helper.js). Settings come in as
+// environment variables, exactly as bridge.ps1 receives them.
+public static class Program
+{
+    static int Num(string v, int d) { int n; return int.TryParse(v, out n) ? n : d; }
+    public static void Main()
+    {
+        Bridge.Run(Num(Environment.GetEnvironmentVariable("CS_APP_PID"), 0), Num(Environment.GetEnvironmentVariable("CS_RETURN_HOLD_MS"), 700),
+            Num(Environment.GetEnvironmentVariable("CS_COMBO_HOLD_MS"), 500), Num(Environment.GetEnvironmentVariable("CS_SWITCH_HOLD_MS"), 500),
+            Environment.GetEnvironmentVariable("CS_DEBUG") ?? "");
+    }
+}
+
 public static class Bridge
 {
     static readonly object gate = new object();
@@ -699,6 +753,9 @@ public static class Bridge
     {
         bool dbg = debug == "1";
         bool padSeen = false, lastConn = false;
+        string lastKind = "";
+        bool fallback = Environment.GetEnvironmentVariable("CS_PADFALLBACK") != "0";
+        int joyId = -1; long joyRetry = 0;
         int lastBtn = -1, lastTrig = -1;
         try { Native.SetProcessDPIAware(); } catch (Exception) { }     // physical pixels, so SetCursorPos matches what is on screen
         try { Native.timeBeginPeriod(1); } catch (Exception) { }
@@ -744,6 +801,32 @@ public static class Bridge
                 if (ml > bestL) { bestL = ml; p.LX = st.Pad.LX; p.LY = st.Pad.LY; }
                 if (mr > bestR) { bestR = mr; p.RX = st.Pad.RX; p.RY = st.Pad.RY; }
             }
+            // No Xbox-style pad: look for a PlayStation / generic HID pad through the old joystick API.
+            string kind = "xinput";
+            if (!p.Connected && fallback && now >= joyRetry)
+            {
+                JOYINFOEX j = new JOYINFOEX();
+                bool got = false;
+                try
+                {
+                    for (int pass = 0; pass < 2 && !got; pass++)
+                    {
+                        uint from = (uint)(pass == 0 && joyId >= 0 ? joyId : 0), to = (uint)(pass == 0 && joyId >= 0 ? joyId + 1 : 16);
+                        if (pass == 0 && joyId < 0) continue;
+                        for (uint i = from; i < to && !got; i++)
+                        {
+                            j.dwSize = (uint)Marshal.SizeOf(typeof(JOYINFOEX)); j.dwFlags = 0xFF;        // JOY_RETURNALL
+                            if (Native.joyGetPosEx(i, ref j) == 0) { joyId = (int)i; got = true; }
+                        }
+                        if (!got && pass == 0) joyId = -1;
+                    }
+                }
+                catch (Exception) { fallback = false; }                                      // winmm missing: give up quietly
+                if (got) { p = PadMap.FromJoy(j); kind = "hid"; } else joyRetry = now + 1500;
+            }
+            else if (!p.Connected) kind = "";
+            if (p.Connected && kind != lastKind && kind.Length > 0) { lastKind = kind; sink.Emit("PADKIND " + kind); }
+
             // Tell the log whether a pad is visible at all. No "PAD 1" ever = the pad is not an XInput device.
             if (!padSeen || p.Connected != lastConn) { padSeen = true; lastConn = p.Connected; sink.Emit(p.Connected ? "PAD 1" : "PAD 0"); }
             if (dbg && p.Connected)

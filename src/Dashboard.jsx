@@ -5,6 +5,7 @@ import { useSystem } from './useSystem'
 import Splash from './Splash'
 import Appearance from './Appearance'
 import QuickMenu from './QuickMenu'
+import ControlsView from './Controls'
 import MusicPanel, { useMedia, SERVICES, MUSIC_ROWS } from './Music'
 import { LockScreen, PinModal, PIN_KEYS, movePinSel } from './Lock'
 import LoadingScreen from './Loading'
@@ -50,6 +51,7 @@ export default function Dashboard() {
   const [modal, setModal] = useState(null)
   const [awake, setAwake] = useState(true)     // button-hint dock visibility
   const [toast, setToast] = useState(null)
+  const [helperPad, setHelperPad] = useState({ connected: false, reported: false, kind: '' })     // what the background helper sees
   const [padPaused, setPadPaused] = useState(false)    // the on-screen keyboard / window switcher is up: this page must ignore the pad
   const [mouseOn, setMouseOn] = useState(false)    // Controller Mouse (the cursor is driven by the input bridge in main.js)
   const [volShow, setVolShow] = useState(false)
@@ -94,6 +96,7 @@ export default function Dashboard() {
     window.shell.onMouse(setMouseOn)
     window.shell.onHud((text) => notify(text))
     window.shell.onInputPause(setPadPaused)
+    window.shell.onHelperPad(setHelperPad); window.shell.helperPad().then(setHelperPad).catch(() => {})
     window.shell.onReturnCover(() => {                      // the return screen is up: hide under it, then reveal smoothly
       document.body.classList.add('returning')
       clearTimeout(window.__retT); window.__retT = setTimeout(() => document.body.classList.remove('returning'), 12000)     // never stay hidden
@@ -130,9 +133,13 @@ export default function Dashboard() {
   // First run, in order: offer a PIN (skippable), then pick the games folder.
   useEffect(() => {
     if (!data || !boot || splash || modal || locked || launching) return
+    if (boot.safeMode && !safeShown.current) { safeShown.current = true; setModal({ type: 'safemode', sel: 0 }); return }
     if (!security.prompted && !security.pinSet) { setModal({ type: 'pinoffer', sel: 0 }); return }
-    if (!data.config.setupComplete) window.shell.setupDefaults().then((def) => setModal((m) => m ?? { type: 'setup', sel: 0, def }))
+    if (!data.config.setupComplete) { window.shell.setupDefaults().then((def) => setModal((m) => m ?? { type: 'setup', sel: 0, def })); return }
+    if (!data.config.controlsSeen) { window.shell.setOption('controlsSeen', true); setModal({ type: 'controls', sel: 0 }) }      // first run: show every shortcut once
   }, [data, boot, splash, modal, locked, launching, security])
+  const safeShown = useRef(false)
+  useEffect(() => { if (boot && data) window.shell.ready() }, [!!boot, !!data])       // a start only counts as good once the page really loaded
 
   // ---------- actions ----------
   const busy = async (fn, text = 'Working…', after = null) => {     // `after`: modal to come back to (keeps menus open)
@@ -143,7 +150,7 @@ export default function Dashboard() {
   const browse = async (base, dir) => { const r = await window.shell.fsList(dir, base.mode); setModal({ type: 'browser', ...base, ...r, sel: 0 }) }
   const openBrowser = async (mode, onPick, title) => browse({ mode, onPick, title, prev: modal }, await window.shell.fsStart(mode))
   const pickArt = (g, kind) => openBrowser('image', (f) => busy(() => window.shell.setArt(g.id, kind, f), 'Saving artwork…'), kind === 'tile' ? 'Choose a tile image' : 'Choose a wallpaper')
-  const ask = (name, power, sub) => open({ type: 'confirm', sel: 0, item: { name, power, sub } })
+  const ask = (name, power, sub, run) => open({ type: 'confirm', sel: 0, item: { name, power, sub, run } })
   const keyboard = (title, onSubmit, mask = false, initial = '') => open({ type: 'keyboard', title, value: initial, mask, show: false, layer: 'abc', r: 1, c: 0, onSubmit })
 
   // The loading screen goes up first; the main process tells us when the game's own window is there ('shell:game' ready).
@@ -305,10 +312,41 @@ export default function Dashboard() {
           { label: `Steam games: ${data?.config.importSteam ? 'Shown' : 'Hidden'}`, sub: 'Import installed Steam games', run: () => busy(() => window.shell.setCfg({ importSteam: !data?.config.importSteam }), 'Updating…') },
           { label: 'Change games folder', sub: data?.config.gamesFolders.join(', ') || 'Not set', run: () => openBrowser('folder', setFolder, 'Choose your games folder') },
           { label: 'Rescan library', run: () => busy(window.shell.rescan, 'Scanning games…') },
+          { label: 'Controls', sub: 'Every button and shortcut', run: () => open({ type: 'controls', sel: 0 }) },
+          { label: 'Advanced', sub: 'Launching, cursors, controllers, diagnostics, recovery', run: () => open({ type: 'advanced', sel: 0 }) },
           { label: 'Open config folder', sub: 'config, theme, overrides, apps', run: () => { window.shell.openConfig(); setModal(null) } },
           { label: 'Close', run: () => setModal(m.prev ?? null) },
         ]
       }
+      case 'advanced': {
+        const c = data?.config || {}
+        const prio = Array.isArray(c.launchPriority) && c.launchPriority.length ? c.launchPriority : ['shortcut', 'exe']
+        const set = (key, value) => busy(() => window.shell.setOption(key, value), 'Saving…', modal)          // stays on this menu
+        const on = (v, dflt = true) => (v === undefined ? dflt : v !== false)
+        const flip = (key, dflt = true) => () => set(key, !on(c[key], dflt))
+        const sizes = [32, 48, 64, 96, 128]
+        const size = Number(c.cursorSize) || 64
+        return [
+          { label: `Launch games with: ${prio[0] === 'exe' ? 'App first' : 'Shortcut first'}`, sub: prio[0] === 'exe' ? 'The .exe, and a shortcut only if there is no .exe' : 'A shortcut in or beside the game folder, else the .exe', run: () => set('launchPriority', prio[0] === 'exe' ? ['shortcut', 'exe'] : ['exe', 'shortcut']) },
+          { label: `Return screen: ${on(c.returnSplash) ? 'On' : 'Off'}`, sub: 'Covers the screen while Durv Software comes back from a game', run: flip('returnSplash') },
+          { label: `Minimize a game that blocks going home: ${on(c.returnMinimizesGame) ? 'On' : 'Off'}`, sub: 'Last resort when Windows will not bring the launcher forward (never closes it)', run: flip('returnMinimizesGame') },
+          { label: `Window switcher takes focus: ${on(c.switcherTakesFocus) ? 'On' : 'Off'}`, sub: 'Stops games reading the controller while you choose a window', run: flip('switcherTakesFocus') },
+          { label: `Custom cursors: ${on(c.customCursor) ? 'On' : 'Off'}`, sub: 'Takes effect after a restart', run: flip('customCursor') },
+          { label: `Cursor size: ${size} px`, sub: 'Bigger is sharper and larger. Restart to apply', run: () => set('cursorSize', sizes[(Math.max(0, sizes.indexOf(size)) + 1) % sizes.length]) },
+          { label: `Controller shortcuts: ${on(c.inputBridge) ? 'On' : 'Off'}`, sub: 'The background helper behind every shortcut. Restart to apply', run: flip('inputBridge') },
+          { label: `PlayStation & other controllers: ${on(c.padFallback) ? 'On' : 'Off'}`, sub: 'Also read non-Xbox pads for the shortcuts. Restart to apply', run: flip('padFallback') },
+          { label: 'Export diagnostics', sub: 'Saves one file to attach to a bug report', run: async () => { const r = await window.shell.exportDiag().catch(() => ({ ok: false })); notify(r.ok ? 'Saved to the config folder' : 'Could not save diagnostics', r.ok ? 'info' : 'error') } },
+          { label: 'Reset settings', sub: 'Back to defaults (a backup is kept; your games folder stays)', run: () => ask('Reset settings', null, 'Your settings go back to the defaults. A backup of the current file is kept.', () => busy(() => window.shell.resetConfig(), 'Resetting…')) },
+          { label: 'Exit to Windows', sub: 'Starts the desktop and closes Durv Software', run: () => ask('Exit to Windows', null, 'Starts the Windows desktop and closes Durv Software.', () => window.shell.exitToWindows()) },
+          { label: 'Back', run: () => setModal(m.prev ?? null) },
+        ]
+      }
+      case 'safemode': return [
+        { label: 'Continue in safe mode', sub: 'Controller shortcuts, custom cursors and the return screen stay off until you restart', run: () => setModal(null) },
+        { label: 'Reset settings', sub: 'Back to defaults (a backup is kept; your games folder stays)', run: () => busy(() => window.shell.resetConfig(), 'Resetting…') },
+        { label: 'Export diagnostics', sub: 'Saves one file to attach to a bug report', run: async () => { const r = await window.shell.exportDiag().catch(() => ({ ok: false })); notify(r.ok ? 'Saved to the config folder' : 'Could not save diagnostics', r.ok ? 'info' : 'error') } },
+        { label: 'Exit to Windows', run: () => window.shell.exitToWindows() },
+      ]
       case 'power': return [
         ...(security.pinSet ? [{ label: 'Lock', sub: 'Ask for the PIN again', run: lockNow }] : []),
         { label: 'Sleep', run: () => { window.shell.power('sleep'); setModal(null) } },
@@ -469,7 +507,11 @@ export default function Dashboard() {
       if (!modal) return focusTop ? setModal({ type: 'profile', sel: 0 }) : activate(item)
       switch (modal.type) {
         case 'busy': return
-        case 'confirm': if (modal.sel === 1) window.shell.power(modal.item.power); return setModal(modal.sel === 1 ? null : modal.prev ?? null)
+        case 'controls': return setModal(modal.prev ?? null)
+        case 'confirm':
+          if (modal.sel === 1 && modal.item.run) return modal.item.run()
+          if (modal.sel === 1) window.shell.power(modal.item.power)
+          return setModal(modal.sel === 1 ? null : modal.prev ?? null)
         case 'appearance': return modal.sel === 5 ? setModal(modal.prev ?? null) : adjust(modal.sel, 'right')
         case 'music':
           if (modal.sel === 0) return music.command(['prev', 'toggle', 'next'][modal.tsel])
@@ -527,6 +569,14 @@ export default function Dashboard() {
     },
   })
 
+  // The shortcuts run in a background helper that reads Xbox-style and PlayStation pads. If the pad in use is neither, say so once.
+  const hintShown = useRef(false)
+  useEffect(() => {
+    if (!connected || helperPad.connected || !helperPad.reported || hintShown.current) return
+    const t = setTimeout(() => { hintShown.current = true; notify('Controller shortcuts need an Xbox-style or PlayStation controller. This one was not detected', 'error') }, 6000)
+    return () => clearTimeout(t)
+  }, [connected, helperPad])
+
   const pinProps = (m) => {
     const pu = m.purpose
     const title = { unlock: 'Enter your PIN', new: 'Set a PIN', confirm: 'Confirm your PIN', 'cur-change': 'Enter current PIN', 'cur-remove': 'Enter current PIN' }[pu]
@@ -543,13 +593,14 @@ export default function Dashboard() {
     : modal.type === 'music' ? <MusicPanel key="mu" media={music.media} sel={modal.sel} tsel={modal.tsel} busyId={musicBusy} />
     : modal.type === 'pin' ? <PinModal key="pin" {...pinProps(modal)} />
     : modal.type === 'keyboard' ? <KeyboardView key="kb" m={modal} />
+    : modal.type === 'controls' ? <ControlsView key="ctl" />
     : modal.type === 'confirm' ? <Confirm key="c" item={modal.item} sel={modal.sel} />
     : modal.type === 'busy' ? <Busy key="b" text={modal.text} />
     : modal.type === 'browser' ? <Browser key="br" title={modal.title} dir={modal.dir} rows={rows} sel={modal.sel} />
     : <Menu key={modal.type} rows={rows} sel={modal.sel}
         header={modal.type === 'profile' ? <div className="mb-5"><div className="inline-block rounded-full p-[3px]" style={{ background: grad(135) }}><Avatar profile={profile} size={84} /></div></div> : null}
-        title={{ setup: 'Welcome', settings: 'Settings', power: 'Power', art: modal.game?.name, wifi: 'Wi-Fi', bt: 'Bluetooth', profile: 'Profile', pinmenu: 'PIN lock', pinoffer: 'Protect with a PIN?' }[modal.type]}
-        sub={{ setup: 'Pick the folder that holds your games. Durv Software scans it for .exe files and remembers your choice.', pinoffer: 'Keep others out of your library. It only takes a moment, and you can skip it.', art: `ID for overrides.json: ${modal.game?.id}` }[modal.type]} />
+        title={{ setup: 'Welcome', settings: 'Settings', advanced: 'Advanced', safemode: 'Safe mode', power: 'Power', art: modal.game?.name, wifi: 'Wi-Fi', bt: 'Bluetooth', profile: 'Profile', pinmenu: 'PIN lock', pinoffer: 'Protect with a PIN?' }[modal.type]}
+        sub={{ safemode: 'Durv Software did not start properly three times in a row, so the Windows desktop was started too and the risky extras are off for now.', advanced: 'Changes are saved straight away', setup: 'Pick the folder that holds your games. Durv Software scans it for .exe files and remembers your choice.', pinoffer: 'Keep others out of your library. It only takes a moment, and you can skip it.', art: `ID for overrides.json: ${modal.game?.id}` }[modal.type]} />
 
   return (
     <div className="h-full w-full overflow-hidden bg-charcoal">
