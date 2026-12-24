@@ -48,8 +48,13 @@ run('launcher input (jsdom)', process.execPath, [bundle], { env: { ...process.en
 // ---- 3. helper launcher
 run('helper launcher / fallback', process.execPath, [path.join(__dirname, 'helper-fallback.test.js')])
 
+run('diagnostics redaction', process.execPath, [path.join(__dirname, 'redact.test.js')])
+
 // ---- 4. the real app, in Electron
 if (!noApp) {
+  const { assertTemp } = require('./safe-dir')
+  if (process.env.DURV_DATA_DIR) assertTemp(process.env.DURV_DATA_DIR)
+  if (!fs.existsSync(path.join(root, 'dist', 'index.html'))) { console.log('\nThe app tests need the built page. Run: npx vite build'); process.exit(1) }
   const electron = require('electron')
   const needsXvfb = process.platform === 'linux' && !process.env.DISPLAY
   for (const f of fs.readdirSync(path.join(__dirname, 'app')).filter((x) => x.endsWith('.test.js')).sort()) {

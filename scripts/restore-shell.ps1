@@ -10,7 +10,7 @@ $backup = Join-Path $env:APPDATA 'Durv Software\shell-backup.json'
 $restored = $false
 if (Test-Path -LiteralPath $backup) {
   $b = Get-Content -LiteralPath $backup -Raw | ConvertFrom-Json
-  if ($b.hadValue -and $b.value) { Set-ItemProperty -Path $key -Name Shell -Value $b.value; Write-Host "Restored the previous shell: $($b.value)" }
+  if ($b.hadValue -and $b.value -and $b.value -notlike '*Durv Software*') { Set-ItemProperty -Path $key -Name Shell -Value $b.value; Write-Host "Restored the previous shell: $($b.value)" }
   else                           { Remove-ItemProperty -Path $key -Name Shell -ErrorAction SilentlyContinue; Write-Host "Removed the custom shell: Windows will use its normal desktop." }
   Remove-Item -LiteralPath $backup -Force
   $restored = $true

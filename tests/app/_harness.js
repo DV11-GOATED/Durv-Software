@@ -7,12 +7,14 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 const { app, BrowserWindow } = require('electron')
+const { assertTemp } = require('../safe-dir')
 
 app.commandLine.appendSwitch('no-sandbox')
 app.commandLine.appendSwitch('disable-gpu')
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'durv-test-'))
-app.setPath('userData', path.join(sandbox, 'userData'))
-fs.mkdirSync(app.getPath('userData'), { recursive: true })
+process.env.DURV_DATA_DIR = path.join(sandbox, 'userData')     // main.js honours this
+fs.mkdirSync(process.env.DURV_DATA_DIR, { recursive: true })
+app.setPath('userData', process.env.DURV_DATA_DIR)
 
 const T = module.exports
 T.root = path.join(__dirname, '..', '..')
@@ -53,6 +55,7 @@ T.run = (fn, { settle = 4500, timeout = 120000, before } = {}) => {
   process.on('unhandledRejection', (e) => { console.log('UNHANDLED', e && e.stack); T.fails.push('unhandled rejection') })
   if (before) before()                       // e.g. put a boot-state.json or config.json in place before the app starts
   require(path.join(T.root, 'main.js'))
+  try { assertTemp(app.getPath('userData')) } catch (e) { console.log('TEST ERROR', e.message); process.exit(3) }     // before the app is ready, so nothing has been written
   setTimeout(() => { console.log('TIMEOUT'); app.exit(2) }, timeout)
   app.whenReady().then(async () => {
     await T.sleep(settle)

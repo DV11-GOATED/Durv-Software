@@ -7,8 +7,12 @@
       .\install-shell.ps1 -ExePath "D:\Apps\Durv Software.exe"
   Add -Force to skip the confirmation question.
 #>
-param([string]$ExePath = "$env:LOCALAPPDATA\Programs\Durv Software\Durv Software.exe", [switch]$Force)
+param([string]$ExePath = "", [switch]$Force)
 $ErrorActionPreference = 'Stop'
+if (-not $ExePath) {                                     # the installer folder can be named either way
+  $ExePath = "$env:LOCALAPPDATA\Programs\Durv-Software\Durv Software.exe"
+  if (-not (Test-Path -LiteralPath $ExePath)) { $ExePath = "$env:LOCALAPPDATA\Programs\Durv Software\Durv Software.exe" }
+}
 $key    = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $backup = Join-Path $env:APPDATA 'Durv Software\shell-backup.json'
 
@@ -25,6 +29,7 @@ if (-not $Force) { if ((Read-Host "Type YES to continue") -ne 'YES') { Write-Hos
 # 1. back up what is there now (or the fact that there was nothing)
 $current = (Get-ItemProperty -Path $key -Name Shell -ErrorAction SilentlyContinue).Shell
 New-Item -ItemType Directory -Force -Path (Split-Path $backup) | Out-Null
+if ($current -like '*Durv Software*') { $current = $null }   # set up by hand earlier: don't back ourselves up, or restore would bring us back
 if (-not (Test-Path -LiteralPath $backup)) {            # never overwrite the first backup: that is the original setting
   @{ hadValue = ($null -ne $current); value = $current; savedAt = (Get-Date).ToString('s') } | ConvertTo-Json | Set-Content -LiteralPath $backup -Encoding UTF8
 }

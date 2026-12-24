@@ -2,17 +2,19 @@
 // (as real helper output is) cannot make it stutter. Measured frame by frame in the real overlay window.
 const T = require('./_harness')
 
-const REC = `(() => { window.__rec = []; const t0 = performance.now(); const loop = () => {
-  const el = document.querySelector('[style*="translate3d"]')
-  if (el) { const m = /translate3d\\((-?[\\d.]+)%/.exec(el.style.transform); window.__rec.push([performance.now() - t0, m ? 100 + parseFloat(m[1]) : null, 0, Date.now()]) }
-  if (performance.now() - t0 < 1500) requestAnimationFrame(loop) }; loop(); return true })()`
+// Records every value the bar is given, timestamped at the instant it is written (not sampled later, which is off by a frame or more).
+const REC = `(() => { window.__rec = []; const t0 = performance.now()
+  const seen = new MutationObserver((list) => { for (const m of list) { const x = /translate3d\\((-?[\\d.]+)%/.exec(m.target.style.transform || ''); if (x) window.__rec.push([performance.now() - t0, 100 + parseFloat(x[1]), 0, Date.now()]) } })
+  seen.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['style'] })
+  setTimeout(() => seen.disconnect(), 1500); return true })()`
 
 T.run(async () => {
   const overlay = T.overlayWin()
   await overlay.webContents.executeJavaScript(REC)
   const start = Date.now()
-  for (const [t, pct] of [[0, 0], [40, 10], [230, 33], [250, 36], [520, 74]]) {      // uneven, jittery arrival, but always the truth
-    await T.sleep(Math.max(0, t - (Date.now() - start))); T.fire(`HOLD home ${pct} 700`)
+  T.fire('HOLD home 0 700')                                     // the hold starts exactly now
+  for (const t of [40, 230, 250, 520]) {                        // uneven, jittery arrival, but always the truth (timers can run late)
+    await T.sleep(Math.max(0, t - (Date.now() - start))); T.fire(`HOLD home ${Math.min(100, Math.round((Date.now() - start) / 7))} 700`)
   }
   await T.sleep(900); T.fire('HOLD none'); await T.sleep(300)
   const pts = (await overlay.webContents.executeJavaScript('window.__rec')).filter((r) => r[1] != null)
@@ -22,14 +24,13 @@ T.run(async () => {
     const dp = pts[i][1] - pts[i - 1][1]
     if (dp < -0.001) mono = false
     if (pts[i][1] >= 99.9 || pts[i - 1][1] >= 99.9) continue
-    maxStep = Math.max(maxStep, dp); n++
-    // the value was computed from the clock in this frame or the previous one: it must lie between those two clock readings
-    const lo = ((pts[i - 1][3] - start) / 700) * 100 - 1.5, hi = ((pts[i][3] - start) / 700) * 100 + 1.5
-    if (pts[i][1] < lo || pts[i][1] > hi) outside++
+    const truth = ((pts[i][3] - start) / 700) * 100        // written right after it was computed: must agree with the clock
+    if (Math.abs(pts[i][1] - truth) > 5) outside++
+    maxStep = Math.max(maxStep, dp - ((pts[i][3] - pts[i - 1][3]) / 700) * 100); n++     // more than the elapsed time explains
   }
   T.check('the bar never goes backwards', mono)
   T.check(`all ${n} frames match the real clock, whenever the messages arrived`, outside === 0, outside)
-  T.check('no jumps (largest single-frame step ' + maxStep.toFixed(1) + ' points)', maxStep < 14, maxStep)
+  T.check('no jumps beyond what the elapsed time explains (worst ' + maxStep.toFixed(1) + ' points)', maxStep < 5, maxStep)
   await overlay.webContents.executeJavaScript(REC)
   T.fire('HOLD home 5 700'); await T.sleep(250); T.fire('HOLD home 90 700'); await T.sleep(300)
   const last = (await overlay.webContents.executeJavaScript('window.__rec')).filter((r) => r[1] != null).pop()
