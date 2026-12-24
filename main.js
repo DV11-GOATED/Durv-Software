@@ -8,12 +8,14 @@ const crypto = require('crypto')
 const { pathToFileURL } = require('url')
 const sys = require('./lib/sys')
 const security = require('./lib/security')
+const { redact } = require('./lib/redact')
 const { steamGames } = require('./lib/steam')
 const bridge = require('./lib/inputbridge')
 
 // Same data folder in dev and packaged builds: %APPDATA%\Durv Software
+// DURV_DATA_DIR moves it elsewhere (the tests use this so they never touch your real settings).
 app.setName('Durv Software')
-app.setPath('userData', path.join(app.getPath('appData'), 'Durv Software'))
+app.setPath('userData', process.env.DURV_DATA_DIR ? path.resolve(process.env.DURV_DATA_DIR) : path.join(app.getPath('appData'), 'Durv Software'))
 protocol.registerSchemesAsPrivileged([{ scheme: 'art', privileges: { standard: true, secure: true, supportFetchAPI: true } }])
 
 // Smoother rendering on big / 4K screens
@@ -623,7 +625,7 @@ let swGen = 0                          // identifies one opening, so late icon l
 const SW_NAMES = { chrome: 'Google Chrome', msedge: 'Microsoft Edge', firefox: 'Firefox', brave: 'Brave', opera: 'Opera', spotify: 'Spotify',
   explorer: 'File Explorer', code: 'VS Code', windowsterminal: 'Terminal', discord: 'Discord', steam: 'Steam', epicgameslauncher: 'Epic Games', notepad: 'Notepad' }
 function swName(it) {
-  const base = path.basename(it.exe || '', '.exe')
+  const base = path.win32.basename(it.exe || '').replace(/\.exe$/i, '')     // these are Windows paths, whatever OS runs this
   if (!base || /^applicationframehost$/i.test(base)) return it.title
   return SW_NAMES[base.toLowerCase()] || base.charAt(0).toUpperCase() + base.slice(1)
 }
@@ -685,6 +687,7 @@ function pickSwitcher() {
 let holdHideTimer = null
 let holdAnim = null                        // { name, need, anchor }: what the on-screen bar is currently animating
 function showHold(name, pct, need) {
+  const now = Date.now()                            // read the clock first: showing the window takes a moment
   clearTimeout(holdHideTimer)                       // still holding: cancel any pending hide, so the bar never blinks
   const o = createOverlay()
   if (overlayView === 'hidden' || overlayView === 'hud') {
@@ -699,7 +702,6 @@ function showHold(name, pct, need) {
   // The bar animates itself (requestAnimationFrame) from a start time ("anchor") and the total length, so it is smooth no matter how
   // irregularly these messages arrive. Send it only when a hold starts, or when our clock and the bridge's disagree noticeably.
   need = need > 0 ? need : 700
-  const now = Date.now()
   const mine = holdAnim && holdAnim.name === name && holdAnim.need === need ? ((now - holdAnim.anchor) / need) * 100 : null
   if (mine === null || Math.abs(mine - pct) > 14) {
     holdAnim = { name, need, anchor: now - (pct / 100) * need }
@@ -1238,7 +1240,9 @@ async function exportDiagnostics() {
   lines.push('', '--- config.json ---', JSON.stringify(cfg, null, 2))
   lines.push('', '--- boot-state.json ---', JSON.stringify(J.read(BOOT_FILE(), {}), null, 2))
   lines.push('', '--- bridge.log (last 200 lines) ---', tail(path.join(dataDir(), 'bridge.log'), 200))
-  const text = lines.join('\n').replace(/([A-Za-z]:[\\/]Users[\\/])[^\\/\r\n"]+/g, '$1<user>')     // keep the user name out of the file
+  let user = ''
+  try { user = os.userInfo().username } catch {}
+  const text = redact(lines.join('\n'), { user, host: os.hostname() })     // keep personal names out of the file (the PIN is in security.json, never included)
   const file = path.join(dataDir(), `diagnostics-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.txt`)
   fs.writeFileSync(file, text)
   shell.showItemInFolder(file)
